@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use crate::diff::{DiffCache, FileDiff, Row, View};
-use crate::export::{Agent, ExportTarget, format_all};
+use crate::export::{Agent, ExportTarget, copy_text, format_all};
 use crate::file_list::{self, Annotation, Entry, RowKind};
 use crate::forge;
 use crate::git;
@@ -4733,7 +4733,15 @@ impl App {
         let delivered = match target.export(&text) {
             Ok(()) => {
                 self.store.take_all();
-                self.status = target.success_message(n);
+                let msg = target.success_message(n);
+                // An agent send consumes the comments irreversibly, so back them up to the
+                // clipboard: the review survives the agent's input being cleared before it
+                // reads it. Best-effort — a clipboard failure must never fail a delivered send.
+                self.status = if target.label() == "agent" && copy_text(&text).is_ok() {
+                    format!("{msg} · copied")
+                } else {
+                    msg
+                };
                 logln!("export OK");
                 true
             }

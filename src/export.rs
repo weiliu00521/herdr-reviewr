@@ -147,10 +147,45 @@ impl ExportTarget for Agent {
     }
 }
 
+/// Copy `text` to the clipboard via the OSC 52 escape sequence.
+///
+/// The backup path for an agent send: OSC 52 reaches the outer terminal through SSH and
+/// multiplexers with no display server, so the review survives the agent's input being cleared
+/// before it reads it. The native tools above are deliberately not tried here — with no display
+/// their errors bleed into the TUI.
+pub fn copy_text(text: &str) -> Result<()> {
+    let encoded = osc52_base64(text.as_bytes());
+    // /dev/tty, not stdout: stdout is the TUI's alternate screen.
+    let mut tty = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/tty")
+        .context("open /dev/tty for OSC 52")?;
+    write!(tty, "\x1b]52;c;{encoded}\x07").context("write OSC 52 sequence")?;
+    Ok(())
+}
+
+/// Minimal RFC 4648 base64 encoder, so one escape sequence costs no new dependency.
+fn osc52_base64(input: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[((n >> 18) & 0x3f) as usize]);
+        out.push(ALPHABET[((n >> 12) & 0x3f) as usize]);
+        out.push(if chunk.len() > 1 { ALPHABET[((n >> 6) & 0x3f) as usize] } else { b'=' });
+        out.push(if chunk.len() > 2 { ALPHABET[(n & 0x3f) as usize] } else { b'=' });
+    }
+    String::from_utf8(out).expect("base64 is ASCII")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        Agent, CLIPBOARD_TOOLS, Clipboard, ExportTarget, format_all, format_comment, select_tool,
+        Agent, CLIPBOARD_TOOLS, Clipboard, ExportTarget, format_all, format_comment, osc52_base64,
+        select_tool,
     };
     use crate::model::{Comment, Side};
 
@@ -168,6 +203,18 @@ mod tests {
             select_tool(CLIPBOARD_TOOLS, |c| c == "pbcopy" || c == "xclip").map(|(cmd, _)| cmd),
             Some("pbcopy")
         );
+    }
+
+    #[test]
+    fn osc52_base64_pads_every_remainder_and_survives_non_ascii() {
+        // The three chunk remainders, where a hand-rolled encoder gets padding wrong.
+        assert_eq!(osc52_base64(b""), "");
+        assert_eq!(osc52_base64(b"f"), "Zg==");
+        assert_eq!(osc52_base64(b"fo"), "Zm8=");
+        assert_eq!(osc52_base64(b"foo"), "Zm9v");
+        assert_eq!(osc52_base64(b"foobar"), "Zm9vYmFy");
+        // Comment text is arbitrary UTF-8; encoding is over bytes, not chars.
+        assert_eq!(osc52_base64("é".as_bytes()), "w6k=");
     }
 
     #[test]
