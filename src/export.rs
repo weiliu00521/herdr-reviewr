@@ -53,7 +53,8 @@ fn counted_comments(count: usize) -> String {
 
 /// A clipboard tool and the args that make it read stdin into the system clipboard. Tried in
 /// order — the first one present on `PATH` wins. macOS ships `pbcopy`; Linux needs one of these
-/// installed (Wayland `wl-copy`, or X11 `xclip`/`xsel`). OSC 52 and Windows are roadmap.
+/// installed (Wayland `wl-copy`, or X11 `xclip`/`xsel`). None present, or none working, falls
+/// back to OSC 52 (`copy_text`). Windows is roadmap.
 const CLIPBOARD_TOOLS: &[(&str, &[&str])] = &[
     ("pbcopy", &[]),
     ("wl-copy", &[]),
@@ -78,27 +79,38 @@ impl ExportTarget for Clipboard {
         "clipboard failed".to_string()
     }
 
+    /// Native tool first, OSC 52 second. The fallback covers both no tool installed and a tool
+    /// that is installed but cannot reach a display — over SSH to a headless box, `xclip` is on
+    /// `PATH` and fails on every run, so absence is not the only case worth catching.
     fn export(&self, text: &str) -> Result<()> {
-        let (cmd, args) = select_tool(CLIPBOARD_TOOLS, crate::proc::on_path).context(
-            "no clipboard tool found (install wl-clipboard, xclip, or xsel) — \
-             use Send instead",
-        )?;
-        let mut child = crate::proc::command(cmd)
-            .args(args)
-            .stdin(Stdio::piped())
-            .spawn()
-            .with_context(|| format!("spawning {cmd}"))?;
-        child
-            .stdin
-            .as_mut()
-            .with_context(|| format!("{cmd} stdin unavailable"))?
-            .write_all(text.as_bytes())
-            .with_context(|| format!("writing to {cmd}"))?;
-        if !child.wait().with_context(|| format!("waiting for {cmd}"))?.success() {
-            bail!("{cmd} exited non-zero");
+        match select_tool(CLIPBOARD_TOOLS, crate::proc::on_path) {
+            Some((cmd, args)) => copy_via_tool(cmd, args, text).or_else(|_| copy_text(text)),
+            None => copy_text(text),
         }
-        Ok(())
     }
+}
+
+/// Pipe `text` into a platform clipboard tool.
+///
+/// stderr is discarded: a display-less `xclip` writes "Can't open display" straight into the
+/// TUI, and the caller falls back to OSC 52 anyway.
+fn copy_via_tool(cmd: &str, args: &[&str], text: &str) -> Result<()> {
+    let mut child = crate::proc::command(cmd)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("spawning {cmd}"))?;
+    child
+        .stdin
+        .as_mut()
+        .with_context(|| format!("{cmd} stdin unavailable"))?
+        .write_all(text.as_bytes())
+        .with_context(|| format!("writing to {cmd}"))?;
+    if !child.wait().with_context(|| format!("waiting for {cmd}"))?.success() {
+        bail!("{cmd} exited non-zero");
+    }
+    Ok(())
 }
 
 /// The first clipboard tool the `present` predicate accepts, preserving list order.
@@ -149,10 +161,12 @@ impl ExportTarget for Agent {
 
 /// Copy `text` to the clipboard via the OSC 52 escape sequence.
 ///
-/// The backup path for an agent send: OSC 52 reaches the outer terminal through SSH and
-/// multiplexers with no display server, so the review survives the agent's input being cleared
-/// before it reads it. The native tools above are deliberately not tried here — with no display
-/// their errors bleed into the TUI.
+/// Two callers: the backup copy on an agent send (a send consumes the comments, so a cleared
+/// agent input would otherwise lose the review), and `Clipboard`'s fallback. OSC 52 reaches the
+/// outer terminal through SSH and multiplexers with no display server, which is the only path
+/// that works on a headless box.
+///
+/// It cannot confirm delivery: the terminal may drop the sequence and this still returns `Ok`.
 pub fn copy_text(text: &str) -> Result<()> {
     let encoded = osc52_base64(text.as_bytes());
     // /dev/tty, not stdout: stdout is the TUI's alternate screen.
