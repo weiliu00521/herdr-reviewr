@@ -41,6 +41,12 @@ title = "reviewr: close pane"
 contexts = ["pane", "workspace"]
 command = ["bash", "herdr/pane.sh", "close"]
 
+# A herdr restart respawns every saved pane as a bare shell and replays no `launch_argv`, so a
+# reviewr pane comes back empty and no worktree event fires for it. This hook runs after session
+# restore (verified on 0.8.0) and relaunches the UI in place, gated by auto_open; see herdr/pane.sh.
+[[startup]]
+command = ["bash", "herdr/pane.sh", "restore"]
+
 # Auto-open a reviewr pane when a worktree workspace is born (gated by auto_open; see herdr/pane.sh).
 [[events]]
 on = "worktree.created"

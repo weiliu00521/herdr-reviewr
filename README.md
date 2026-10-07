@@ -389,6 +389,11 @@ makes it wait for the toggle:
 auto_open = false   # default: true
 ```
 
+Restarting herdr brings your reviewr panes back running. herdr restores the pane but not the
+program in it, so reviewr relaunches itself in place when the server starts — same pane, same tab,
+same layout. A pane you are working in is never touched, and `auto_open = false` opts out of this
+too.
+
 A layout places reviewr like any other program. Give one pane the command:
 
 ```toml

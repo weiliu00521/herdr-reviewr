@@ -5,6 +5,7 @@
 #   pane.sh open        open a reviewr pane, no-op if one is open
 #   pane.sh close       close every reviewr pane, no-op if none
 #   pane.sh auto-open   worktree workspace-birth hook, gated by auto_open and placement
+#   pane.sh restore     startup hook: relaunch the UI in reviewr panes a restart left as shells
 #
 # A reviewr pane is any pane running the review UI in its foreground process group, read
 # live per pane. The `reviewr` label is display only
@@ -85,6 +86,141 @@ refuse() {
   exit 1
 }
 
+is_git_repo() { [ -n "$1" ] && git -C "$1" rev-parse --show-toplevel >/dev/null 2>&1; }
+
+# The one "this process is the review UI" predicate, shared by the action sweep and the startup
+# restore so the two can never drift. A wrapped launch (`cargo run`) counts through its child; a
+# flag run (`--resolve-plugin-config`) never counts. The executable name in `argv0`/`argv[0]`
+# decides, never `name`: that field is a rewritable process title (docs/herdr-api-notes.md).
+# The flag exclusion mirrors the dispatch in `src/main.rs`, which recognizes the flag anywhere
+# in argv — a future non-UI flag must land in both halves.
+reviewr_proc_jq='def base: split("/") | last;
+  def is_ui: ((((.argv0 // "") | base) == "herdr-reviewr")
+      or ((((.argv // [])[0] // "") | base) == "herdr-reviewr"))
+    and (((.argv // []) | index("--resolve-plugin-config")) == null);'
+
+# Takes the pane id and a scratch file for the call's stderr, which stays out of the JSON
+# handed to jq — a successful call with an advisory on stderr must not read as unreadable.
+# Returns 1 for a pane that is not the review UI — a pane the read reports gone exited
+# between the list and this read and converges like any observed-then-exited pane — and 2
+# for a read that fails any other way, which the caller refuses like a failed pane list.
+is_reviewr_pane() {
+  if ! info=$("$H" pane process-info --pane "$1" 2>"$2"); then
+    case "$(cat "$2" 2>/dev/null)" in
+    *pane_not_found*) return 1 ;;
+    *) return 2 ;;
+    esac
+  fi
+  # No `?` after the key path: an envelope missing `foreground_processes` is a shape
+  # failure and must refuse, never read as "no reviewr pane" — only a present-but-empty
+  # process list may count zero.
+  count=$(printf '%s' "$info" | jq -r "$reviewr_proc_jq"'
+    [.result.process_info.foreground_processes[] | select(is_ui)] | length' 2>/dev/null) || return 2
+  # An empty count is a read that failed some new way, so the `[` error's status 2 refuses
+  # it — a default here would pick the one outcome the failure semantics forbid.
+  [ "$count" -gt 0 ] 2>/dev/null
+}
+
+# `restore` is the startup hook. A herdr restart respawns every saved pane as a plain shell: the
+# saved `launch_argv` is never replayed and no worktree event fires, so a reviewr pane comes back
+# as a bare terminal (verified on 0.8.0, docs/herdr-api-notes.md). herdr does persist the pane's
+# `reviewr` label, which the binary stamps at startup and clears on a normal exit — so a labeled
+# pane sitting at an untouched login shell is exactly a reviewr pane that lost its process.
+# Relaunch in place with `pane run`: same pane, same tab, same layout, nothing opened. Gated by
+# `auto_open`, which means "reviewr never launches itself"; a layout or session plugin that owns
+# reviewr's placement stays the only thing that opens it. A hook that fails
+# reports through stderr for herdr's plugin log and still exits 0: one unreachable workspace must
+# not abandon the rest, and a failed startup hook has no user to refuse to.
+if [ "$mode" = restore ]; then
+  [ "$auto_open" = "false" ] && exit 0
+  # Every workspace, not just the focused one the startup context names: a restart brings all
+  # of them back at once.
+  workspaces=$("$H" workspace list 2>/dev/null | jq -r '.result.workspaces[].workspace_id // empty' 2>/dev/null)
+  [ -n "$workspaces" ] || { printf 'reviewr: herdr workspace list failed\n' >&2; exit 0; }
+  scratch=$(mktemp) || { printf 'reviewr: cannot create a temp file\n' >&2; exit 0; }
+  trap 'rm -f "$scratch"' EXIT
+
+  # A restored pane holds nothing but shells: its login shell, plus whatever transient subshell
+  # the rc files are running at that instant (observed at startup on 0.8.0 — a second `bash` in
+  # the group, argv not yet readable). The review UI already running is a pane herdr never
+  # dropped, and any non-shell process is the user's own program — `pane run` types into the
+  # shell, so a busy pane is never touched. Shell detection may fall back to the rewritable
+  # `name`, which only ever costs a skip; the UI's own identity never does (see above).
+  classify_pane() {
+    info=$("$H" pane process-info --pane "$1" 2>"$scratch") || return 2
+    printf '%s' "$info" | jq -er "$reviewr_proc_jq"'
+      def shellish: base | ltrimstr("-")
+        | . == "bash" or . == "zsh" or . == "sh" or . == "fish" or . == "dash" or . == "ksh";
+      .result.process_info.foreground_processes as $ps
+      | if ([$ps[] | select(is_ui)] | length) > 0 then "reviewr"
+        elif ($ps | length) > 0 and all($ps[];
+          ((.argv0 // "") | select(. != "")) // ((.argv // [])[0] // "") // (.name // "")
+            | shellish)
+        then "shell"
+        else "other" end' 2>/dev/null || return 2
+  }
+
+  # Every candidate first, across every workspace, so the settle loop below can wait on all of
+  # them at once instead of paying its timeout one pane at a time. The label is the only
+  # surviving mark of a reviewr pane across a restart, and the pane's live cwd is where the UI
+  # must come back up. herdr falls back to $HOME for a saved cwd that no longer exists, and a
+  # worktree can be removed between sessions; the UI has nothing to review there.
+  pending=""
+  while IFS= read -r w; do
+    [ -n "$w" ] || continue
+    ws_json=$("$H" pane list --workspace "$w" 2>/dev/null)
+    printf '%s' "$ws_json" | jq -e '.result.panes' >/dev/null 2>&1 ||
+      { printf 'reviewr: herdr pane list failed for %s\n' "$w" >&2; continue; }
+    labeled=$(printf '%s' "$ws_json" | jq -r '.result.panes[]
+      | select((.label // "") == "reviewr")
+      | "\(.pane_id)\t\(.foreground_cwd // .cwd // "")"' 2>/dev/null)
+    while IFS=$'\t' read -r p pane_cwd; do
+      [ -n "$p" ] || continue
+      is_git_repo "$pane_cwd" || continue
+      pending="$pending$p"$'\n'
+    done <<EOF
+$labeled
+EOF
+  done <<EOF
+$workspaces
+EOF
+
+  # The hook fires the moment restore finishes, while every respawned shell is still running its
+  # rc files — a pane mid-startup shows whatever those spawn (observed: a `tail` from the user's
+  # bashrc), which reads exactly like a pane the user is working in. So poll until each pane
+  # settles at a bare shell rather than deciding on the first read. A pane that never settles
+  # is left alone: mistaking a busy pane for an empty one would type into the user's program.
+  # Waiting here costs nothing visible — the hook is not on any interactive path.
+  deadline=$((SECONDS + ${HERDR_REVIEWR_SETTLE_SECONDS:-20})) # the env override is for the tests
+  restored=""
+  while [ -n "$pending" ]; do
+    still=""
+    while IFS= read -r p; do
+      [ -n "$p" ] || continue
+      state=$(classify_pane "$p") ||
+        { printf 'reviewr: herdr pane process-info failed for %s\n' "$p" >&2; continue; }
+      case "$state" in
+      reviewr) continue ;; # herdr never dropped this one
+      other)
+        [ "$SECONDS" -lt "$deadline" ] && still="$still$p"$'\n'
+        continue
+        ;;
+      esac
+      if "$H" pane run "$p" "$REVIEWR" >/dev/null 2>&1; then
+        restored="$restored $p"
+      else
+        printf 'reviewr: herdr pane run failed for %s\n' "$p" >&2
+      fi
+    done <<EOF
+$pending
+EOF
+    pending="$still"
+    [ -z "$pending" ] || sleep 1
+  done
+  [ -z "$restored" ] || printf 'restored%s\n' "$restored"
+  exit 0
+fi
+
 ws="${HERDR_WORKSPACE_ID:-}"
 pane="${HERDR_PANE_ID:-}"
 cwd=""
@@ -106,38 +242,6 @@ fi
 panes_json=$("$H" pane list --workspace "$ws" 2>/dev/null) && [ -n "$panes_json" ] &&
   printf '%s' "$panes_json" | jq -e '.result.panes' >/dev/null 2>&1 ||
   refuse "herdr pane list failed for $ws"
-
-# A reviewr pane runs the review UI in its foreground process group. A wrapped launch (`cargo run`) counts through its child; a flag run
-# (`--resolve-plugin-config`) never counts. The executable name in `argv0`/`argv[0]`
-# decides, never `name`: that field is a rewritable process title (docs/herdr-api-notes.md).
-# The flag exclusion mirrors the dispatch in `src/main.rs`, which recognizes the flag
-# anywhere in argv — a future non-UI flag must land in both halves.
-# Takes the pane id and a scratch file for the call's stderr, which stays out of the JSON
-# handed to jq — a successful call with an advisory on stderr must not read as unreadable.
-# Returns 1 for a pane that is not the review UI — a pane the read reports gone exited
-# between the list and this read and converges like any observed-then-exited pane — and 2
-# for a read that fails any other way, which the caller refuses like a failed pane list.
-is_reviewr_pane() {
-  if ! info=$("$H" pane process-info --pane "$1" 2>"$2"); then
-    case "$(cat "$2" 2>/dev/null)" in
-    *pane_not_found*) return 1 ;;
-    *) return 2 ;;
-    esac
-  fi
-  # No `?` after the key path: an envelope missing `foreground_processes` is a shape
-  # failure and must refuse, never read as "no reviewr pane" — only a present-but-empty
-  # process list may count zero.
-  count=$(printf '%s' "$info" | jq -r '
-    def base: split("/") | last;
-    [.result.process_info.foreground_processes[]
-      | select((((.argv0 // "") | base) == "herdr-reviewr")
-          or ((((.argv // [])[0] // "") | base) == "herdr-reviewr"))
-      | select(((.argv // []) | index("--resolve-plugin-config")) == null)]
-    | length' 2>/dev/null) || return 2
-  # An empty count is a read that failed some new way, so the `[` error's status 2 refuses
-  # it — a default here would pick the one outcome the failure semantics forbid.
-  [ "$count" -gt 0 ] 2>/dev/null
-}
 
 # The workspace's reviewr panes: any tab, any placement, however they were launched.
 # The actions and a layout's own pane converge on one set. The
@@ -226,14 +330,13 @@ open | auto-open)
   fi
   ;;
 *)
-  refuse "unknown mode '$mode' (toggle | open | close | auto-open)"
+  refuse "unknown mode '$mode' (toggle | open | close | auto-open | restore)"
   ;;
 esac
 
 # Opening from here on. Prefer the focused pane's live `foreground_cwd`, read from the
 # pane-list snapshot already in hand, over the context's launch cwd (the launch-vs-live split is docs/herdr-api-notes.md). The mode guard
 # keeps auto-open on the event payload's cwd set above.
-is_git_repo() { [ -n "$1" ] && git -C "$1" rev-parse --show-toplevel >/dev/null 2>&1; }
 live=""
 if [ "$mode" != auto-open ] && [ -n "${HERDR_PLUGIN_CONTEXT_JSON:-}" ]; then
   fp=$(printf '%s' "$HERDR_PLUGIN_CONTEXT_JSON" | jq -r '.focused_pane_id // empty' 2>/dev/null)

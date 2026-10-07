@@ -29,10 +29,39 @@ command = ["bash", "herdr/pane.sh", "auto-open"]
 [[events]]
 on = "worktree.opened"
 command = ["bash", "herdr/pane.sh", "auto-open"]
+
+[[startup]]                                 # run once when the herdr server starts
+command = ["bash", "herdr/pane.sh", "restore"]
 ```
 
 Lifecycle: `herdr plugin link <dir>` (local dev, no build) · `herdr plugin install <owner>/<repo>` ·
 `plugin list` · `plugin action invoke <action_id> --plugin <id>` · `plugin log list --plugin <id>`.
+
+## Session restore and the startup hook (verified live, 0.8.0, 2026-09-08)
+
+A herdr restart does **not** bring a plugin pane back. `~/.config/herdr/session.json` saves each
+pane's `cwd`, `label`, and `launch_argv`, but restore respawns every pane as a plain login shell
+and only re-drives *agent* panes; `launch_argv` is never replayed and no event fires for the
+restored panes. A reviewr pane therefore comes back as a bare terminal in the right tab.
+
+What does survive is the pane's `label` — the string the binary stamps at startup and clears on a
+normal exit. A killed server never clears it, so a labeled pane running a bare shell is exactly a
+reviewr pane that lost its process. `pane.sh restore` keys on that and relaunches with
+`herdr pane run <pane_id> <binary>`, which keeps the pane, its tab, and the layout.
+
+- **`[[startup]]` runs once per server start, after session restore** — the restored panes are
+  already listable. It gets the full plugin env plus `HERDR_PLUGIN_EVENT=startup` and a context
+  whose `invocation_source` is `"startup"`. That context names only the *focused* workspace, so a
+  sweep over every workspace has to walk `workspace list` itself.
+- **The hook fires while the respawned shells are still sourcing their rc files.** Their
+  foreground process group holds whatever rc spawns at that instant (observed: a `tail` from the
+  user's `.bashrc`, and a second `bash` whose `argv` is not yet readable), which is
+  indistinguishable from a pane the user is working in — so the restore waits for each pane to
+  settle at a bare shell instead of deciding on its first read.
+- **`herdr pane run <pane_id> <command>…`** types the command into the pane's shell. It is the
+  only way back into an existing pane: `plugin pane open` would make a second one.
+- No `session.*` / `workspace.restored` event exists (checked the whole event table in 0.8.0), and
+  0.9.0's release notes carry no fix for plugin-pane restore.
 
 ## Pane identity: the plain-pane surface (verified 2026-07-31)
 

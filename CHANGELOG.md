@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- **reviewr panes survive a herdr restart.** herdr restores the pane but not the program in it, so
+  a reviewr pane came back as a bare shell. A startup hook now relaunches the UI in place — same
+  pane, same tab, same layout. A pane running something else is left alone, and `auto_open = false`
+  opts out.
+
 ## [0.36.2] — 2026-08-29
 
 ### Fixed

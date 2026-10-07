@@ -10,12 +10,13 @@ fn reviewr_bin() -> &'static str {
 }
 
 /// A fake herdr, answering in the live 0.7.5 envelope shapes (docs/herdr-api-notes.md).
-/// `pane list` serves `panes.json` (else one plain pane), `pane process-info` serves the
+/// `pane list` serves `panes.json` (else one plain pane), `workspace list` serves
+/// `workspaces.json` (else one workspace `w1`), `pane process-info` serves the
 /// per-pane `procinfo-<id>.json` (else a plain shell, which is not a reviewr pane) or fails
-/// with `procfail-<id>.json` on stderr, `pane close` succeeds unless `closefail-<id>`
-/// exists (whose content becomes the failure's stderr), `plugin config-dir` names the
-/// fixture dir itself (after a 5s hang when `configdir-hang` exists), and everything else
-/// answers as a successful `plugin pane open`.
+/// with `procfail-<id>.json` on stderr, `pane run` and `pane close` succeed unless
+/// `runfail-<id>` / `closefail-<id>` exists (whose content becomes the failure's stderr),
+/// `plugin config-dir` names the fixture dir itself (after a 5s hang when `configdir-hang`
+/// exists), and everything else answers as a successful `plugin pane open`.
 fn fake_herdr(dir: &Path) -> (PathBuf, PathBuf) {
     let path = dir.join("herdr");
     let log = dir.join("herdr.log");
@@ -32,8 +33,21 @@ fn fake_herdr(dir: &Path) -> (PathBuf, PathBuf) {
                 "    else printf '%s\\n' '{{\"result\":{{\"panes\":[{{\"pane_id\":\"w1:p1\"}}]}}}}'; fi ;;\n",
                 "  'pane process-info --pane '*)\n",
                 "    if [ -f \"$dir/procfail-$4.json\" ]; then cat \"$dir/procfail-$4.json\" >&2; exit 1; fi\n",
+                "    if [ -d \"$dir/procseq-$4\" ]; then\n",
+                "      n=$(cat \"$dir/procseq-$4/n\" 2>/dev/null || printf 1)\n",
+                "      answer=\"$dir/procseq-$4/$n.json\"\n",
+                "      [ -f \"$answer\" ] || answer=\"$dir/procseq-$4/last.json\"\n",
+                "      printf '%s' $((n + 1)) > \"$dir/procseq-$4/n\"\n",
+                "      cat \"$answer\"; exit 0\n",
+                "    fi\n",
                 "    if [ -f \"$dir/procinfo-$4.json\" ]; then cat \"$dir/procinfo-$4.json\";\n",
                 "    else printf '%s\\n' '{{\"result\":{{\"process_info\":{{\"foreground_process_group_id\":7,\"foreground_processes\":[{{\"pid\":7,\"name\":\"zsh\",\"argv0\":\"zsh\",\"argv\":[\"-zsh\"],\"cwd\":\"/\"}}],\"pane_id\":\"'\"$4\"'\",\"shell_pid\":1}}}}}}'; fi ;;\n",
+                "  'workspace list'*)\n",
+                "    if [ -f \"$dir/workspaces.json\" ]; then cat \"$dir/workspaces.json\";\n",
+                "    else printf '%s\\n' '{{\"result\":{{\"workspaces\":[{{\"workspace_id\":\"w1\"}}]}}}}'; fi ;;\n",
+                "  'pane run '*)\n",
+                "    if [ -f \"$dir/runfail-$3\" ]; then cat \"$dir/runfail-$3\" >&2; exit 1; fi\n",
+                "    printf '%s\\n' '{{\"result\":{{}}}}' ;;\n",
                 "  'pane close '*)\n",
                 "    if [ -f \"$dir/closefail-$3\" ]; then cat \"$dir/closefail-$3\" >&2; exit 1; fi\n",
                 "    printf '%s\\n' '{{\"result\":{{}}}}' ;;\n",
@@ -895,4 +909,237 @@ fn split_placement_open_renames_no_tab() {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let calls = fs::read_to_string(&log).unwrap();
     assert!(!calls.contains("tab rename"), "{calls}");
+}
+
+// ---------------------------------------------------------------------------
+// `restore`: the startup hook. A herdr restart respawns every saved pane as a plain shell and
+// replays no `launch_argv`, so a reviewr pane comes back as a bare terminal that only its
+// surviving `reviewr` label identifies (docs/herdr-api-notes.md).
+// ---------------------------------------------------------------------------
+
+/// One `pane list` answer holding `panes`, each an already-serialized object.
+fn pane_list(dir: &Path, panes: &[String]) {
+    fs::write(dir.join("panes.json"), format!(r#"{{"result":{{"panes":[{}]}}}}"#, panes.join(",")))
+        .unwrap();
+}
+
+/// A labeled reviewr pane entry, live in `cwd`.
+fn labeled_pane(pane: &str, cwd: &Path) -> String {
+    format!(
+        r#"{{"pane_id":"{pane}","label":"reviewr","foreground_cwd":"{cwd}"}}"#,
+        cwd = cwd.display()
+    )
+}
+
+/// The foreground process group of a pane sitting at a bare login shell.
+const IDLE_SHELL: &str = r#"{"pid":7,"name":"bash","argv":["-bash"],"cwd":"/"}"#;
+
+/// `restore`, with the startup hook's environment: no pane or workspace context, and no wait
+/// for a pane that never settles.
+fn run_restore(config_dir: &Path, herdr: &Path) -> Output {
+    Command::new("bash")
+        .arg("herdr/pane.sh")
+        .arg("restore")
+        .env("HERDR_REVIEWR_BIN", reviewr_bin())
+        .env("HERDR_PLUGIN_CONFIG_DIR", config_dir)
+        .env("HERDR_BIN_PATH", herdr)
+        .env("HERDR_REVIEWR_SETTLE_SECONDS", "0")
+        .env_remove("HERDR_WORKSPACE_ID")
+        .env_remove("HERDR_PANE_ID")
+        .env_remove("HERDR_PLUGIN_CONTEXT_JSON")
+        .env_remove("HERDR_PLUGIN_EVENT_JSON")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn restore_relaunches_the_ui_in_a_labeled_pane_left_as_a_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path(), "repo");
+    let (herdr, log) = fake_herdr(dir.path());
+    pane_list(dir.path(), &[labeled_pane("w1:p2", &repo)]);
+    procinfo(dir.path(), "w1:p2", IDLE_SHELL);
+
+    let output = run_restore(dir.path(), &herdr);
+
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("restored w1:p2"));
+    let calls = fs::read_to_string(&log).unwrap();
+    assert!(calls.contains(&format!("pane run w1:p2 {}", reviewr_bin())), "{calls}");
+    // In place: the pane keeps its id, tab and layout, so nothing is opened or closed.
+    assert!(!calls.contains("plugin pane open"), "{calls}");
+    assert!(!calls.contains("pane close"), "{calls}");
+}
+
+#[test]
+fn restore_leaves_a_pane_already_running_the_ui_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path(), "repo");
+    let (herdr, log) = fake_herdr(dir.path());
+    pane_list(dir.path(), &[labeled_pane("w1:p2", &repo)]);
+    procinfo(
+        dir.path(),
+        "w1:p2",
+        r#"{"pid":9,"name":"herdr-reviewr","argv":["/opt/bin/herdr-reviewr"],"cwd":"/"}"#,
+    );
+
+    let output = run_restore(dir.path(), &herdr);
+
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.stdout.is_empty(), "{}", String::from_utf8_lossy(&output.stdout));
+    assert!(!fs::read_to_string(&log).unwrap().contains("pane run"));
+}
+
+#[test]
+fn restore_never_types_into_a_pane_running_the_users_own_program() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path(), "repo");
+    let (herdr, log) = fake_herdr(dir.path());
+    pane_list(dir.path(), &[labeled_pane("w1:p2", &repo)]);
+    procinfo(dir.path(), "w1:p2", r#"{"pid":9,"name":"vim","argv":["vim","notes.md"],"cwd":"/"}"#);
+
+    let output = run_restore(dir.path(), &herdr);
+
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(!fs::read_to_string(&log).unwrap().contains("pane run"));
+}
+
+#[test]
+fn restore_waits_for_a_shell_still_running_its_rc_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path(), "repo");
+    let (herdr, log) = fake_herdr(dir.path());
+    pane_list(dir.path(), &[labeled_pane("w1:p2", &repo)]);
+    // The startup hook fires while the respawned shell is still sourcing its rc, whose own
+    // processes are in the foreground group (observed live on 0.8.0: a `tail` from bashrc).
+    let sequence = dir.path().join("procseq-w1:p2");
+    fs::create_dir(&sequence).unwrap();
+    let busy = format!(
+        r#"{{"result":{{"process_info":{{"foreground_process_group_id":7,"foreground_processes":[{IDLE_SHELL},{{"pid":8,"name":"tail","argv":["tail","-1"],"cwd":"/"}}],"pane_id":"w1:p2","shell_pid":7}}}}}}"#
+    );
+    fs::write(sequence.join("1.json"), &busy).unwrap();
+    fs::write(
+        sequence.join("last.json"),
+        format!(
+            r#"{{"result":{{"process_info":{{"foreground_process_group_id":7,"foreground_processes":[{IDLE_SHELL}],"pane_id":"w1:p2","shell_pid":7}}}}}}"#
+        ),
+    )
+    .unwrap();
+
+    let output = Command::new("bash")
+        .arg("herdr/pane.sh")
+        .arg("restore")
+        .env("HERDR_REVIEWR_BIN", reviewr_bin())
+        .env("HERDR_PLUGIN_CONFIG_DIR", dir.path())
+        .env("HERDR_BIN_PATH", &herdr)
+        .env("HERDR_REVIEWR_SETTLE_SECONDS", "10")
+        .env_remove("HERDR_WORKSPACE_ID")
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("restored w1:p2"));
+    assert!(fs::read_to_string(&log).unwrap().contains("pane run w1:p2"));
+}
+
+#[test]
+fn restore_sweeps_every_workspace_and_ignores_unlabeled_panes() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path(), "repo");
+    let (herdr, log) = fake_herdr(dir.path());
+    fs::write(
+        dir.path().join("workspaces.json"),
+        r#"{"result":{"workspaces":[{"workspace_id":"w1"},{"workspace_id":"w2"}]}}"#,
+    )
+    .unwrap();
+    pane_list(
+        dir.path(),
+        &[
+            format!(r#"{{"pane_id":"w1:p1","foreground_cwd":"{}"}}"#, repo.display()),
+            labeled_pane("w1:p2", &repo),
+        ],
+    );
+    procinfo(dir.path(), "w1:p1", IDLE_SHELL);
+    procinfo(dir.path(), "w1:p2", IDLE_SHELL);
+
+    let output = run_restore(dir.path(), &herdr);
+
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let calls = fs::read_to_string(&log).unwrap();
+    assert!(calls.contains("pane list --workspace w1"), "{calls}");
+    assert!(calls.contains("pane list --workspace w2"), "{calls}");
+    assert!(!calls.contains("pane run w1:p1"), "an unlabeled pane is not reviewr's: {calls}");
+    // The fake serves one pane list to both workspaces, so the one labeled pane relaunches twice.
+    assert!(calls.contains("pane run w1:p2"), "{calls}");
+}
+
+#[test]
+fn restore_skips_a_pane_whose_cwd_is_no_longer_a_git_repo() {
+    let dir = tempfile::tempdir().unwrap();
+    let (herdr, log) = fake_herdr(dir.path());
+    // herdr falls back to $HOME for a saved cwd that no longer exists, and a worktree can be
+    // removed between sessions.
+    pane_list(dir.path(), &[labeled_pane("w1:p2", dir.path())]);
+    procinfo(dir.path(), "w1:p2", IDLE_SHELL);
+
+    let output = run_restore(dir.path(), &herdr);
+
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let calls = fs::read_to_string(&log).unwrap();
+    assert!(!calls.contains("pane run"), "{calls}");
+    assert!(!calls.contains("process-info"), "the cwd check comes first: {calls}");
+}
+
+#[test]
+fn disabled_auto_open_stops_restore_before_herdr_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("config.toml"), "auto_open = false\n").unwrap();
+    let (herdr, log) = fake_herdr(dir.path());
+
+    let output = run_restore(dir.path(), &herdr);
+
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.is_empty());
+    assert!(!log.exists(), "auto_open = false means reviewr never launches itself");
+}
+
+#[test]
+fn restore_reports_a_failed_relaunch_and_finishes_the_sweep() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path(), "repo");
+    let (herdr, log) = fake_herdr(dir.path());
+    pane_list(dir.path(), &[labeled_pane("w1:p2", &repo), labeled_pane("w1:p3", &repo)]);
+    procinfo(dir.path(), "w1:p2", IDLE_SHELL);
+    procinfo(dir.path(), "w1:p3", IDLE_SHELL);
+    fs::write(dir.path().join("runfail-w1:p2"), "boom\n").unwrap();
+
+    let output = run_restore(dir.path(), &herdr);
+
+    // A startup hook has no user to refuse to: it reports through stderr and still exits 0.
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("w1:p2"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("restored w1:p3"), "{stdout}");
+    assert!(fs::read_to_string(&log).unwrap().contains("pane run w1:p3"));
+}
+
+#[test]
+fn manifest_wires_restore_to_the_startup_hook() {
+    let manifest: toml::Table =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("herdr-plugin.toml"))
+            .unwrap()
+            .parse()
+            .unwrap();
+    let startup =
+        manifest.get("startup").and_then(toml::Value::as_array).expect("manifest startup");
+    let commands = startup
+        .iter()
+        .filter_map(|entry| {
+            let command = entry.as_table()?.get("command")?.as_array()?;
+            command.iter().map(toml::Value::as_str).collect::<Option<Vec<_>>>()
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(commands, [["bash", "herdr/pane.sh", "restore"]]);
 }
