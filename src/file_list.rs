@@ -1,22 +1,16 @@
-//! The file-list directory tree: the scope's changed files grouped into a collapsible
-//! tree of directories and files, flattened to the rows the navigator paints.
-//!
-//! This module is pure — it turns a `&[ChangedFile]` plus the set
-//! of collapsed directory paths into a flat `Vec<Row>`; selection, expansion state, and
-//! rendering live in `app.rs` and `ui.rs`.
+//! The navigator's tree: entries grouped into collapsible directories, flattened to rows.
 
 use std::collections::{BTreeMap, HashSet};
 use std::hash::BuildHasher;
 
-use crate::model::{ChangeKind, ChangedFile};
+use crate::model::ChangedFile;
 
 /// A visible row of the flattened tree: a directory or a file.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Row {
     /// Nesting level, for indentation.
     pub depth: usize,
-    /// The segment(s) shown — a directory name, a file basename, or a collapsed chain
-    /// joined with `/` (single-child directories fold into their child).
+    /// A directory name, a basename, or a single-child chain joined with `/`.
     pub name: String,
     pub kind: RowKind,
     /// Whether git ignores this row's path — rendered dimmed in `All files`.
@@ -26,53 +20,32 @@ pub struct Row {
 /// What a [`Row`] is: a directory (togglable) or a file (opens the read pane).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum RowKind {
-    /// A directory: its full path keys its expansion state.
-    Dir { path: String, expanded: bool },
-    /// A file: its index into the source `&[Entry]`, plus its annotation when changed.
-    File { index: usize, annotation: Option<Annotation> },
+    /// A directory, keyed by its path; `has_change` marks a collapsed folder holding a change.
+    Dir { path: String, expanded: bool, has_change: bool },
+    /// A file: its index into the source `&[Entry]`, which holds its change.
+    File { index: usize },
 }
 
-/// The change a file carries in the active scope, shown inline in the tree. Absent on an
-/// unchanged `All files` file.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Annotation {
-    pub change: ChangeKind,
-    pub additions: u32,
-    pub deletions: u32,
-}
-
-impl From<&ChangedFile> for Annotation {
-    /// The scope annotation a changed file carries — the one mapping, shared by the `Changes`
-    /// entry build and `app.rs`'s changeset map so a new field can't be wired in one and missed.
-    fn from(f: &ChangedFile) -> Self {
-        Self { change: f.kind, additions: f.additions, deletions: f.deletions }
-    }
-}
-
-/// The navigator's source row: a path, plus the rename source and the scope annotation when
-/// it has one. `Changes` annotates every entry; `All files` annotates only changed files.
+/// A navigator entry: a path, and its change in the active scope.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Entry {
     pub path: String,
-    pub previous_path: Option<String>,
-    pub annotation: Option<Annotation>,
+    pub annotation: Option<ChangedFile>,
     /// Whether git ignores this path — drives dimming in `All files`.
     pub ignored: bool,
-    /// A wholly-ignored directory placeholder whose children load lazily on expand; never
-    /// set on a `Changes` entry.
+    /// A wholly ignored directory whose children load on expand.
     pub is_dir: bool,
 }
 
 impl Entry {
     /// A `Changes` entry from a changed file: annotated and rename-aware.
     pub fn from_changed(f: &ChangedFile) -> Self {
-        Self {
-            path: f.path.clone(),
-            previous_path: f.previous_path.clone(),
-            annotation: Some(Annotation::from(f)),
-            ignored: false,
-            is_dir: false,
-        }
+        Self { path: f.path.clone(), annotation: Some(f.clone()), ignored: false, is_dir: false }
+    }
+
+    /// An `All files` entry from a worktree listing, annotated with its change if it has one.
+    pub fn from_worktree(w: crate::git::WorktreeEntry, annotation: Option<ChangedFile>) -> Self {
+        Self { path: w.path, annotation, ignored: w.ignored, is_dir: w.is_dir }
     }
 }
 
@@ -94,22 +67,18 @@ impl Row {
     }
 }
 
-/// One directory node: its sub-directories and the files directly in it, both keyed by name
-/// so iteration is alphabetical.
+/// One directory node, its children keyed by name so they iterate alphabetically.
 #[derive(Default)]
 struct Dir {
     dirs: BTreeMap<String, Dir>,
     files: BTreeMap<String, usize>,
-    /// Set when a wholly-ignored directory placeholder created this node — its row renders
-    /// dimmed. A directory derived from tracked file paths stays `false`.
+    /// Created by an ignored-directory placeholder, so its row is dimmed.
     ignored: bool,
+    /// Whether an annotated entry lies anywhere below, marked as entries are inserted.
+    has_change: bool,
 }
 
-/// Flatten `entries` into the visible tree rows. `default_expanded` sets a directory's
-/// resting state — `true` for `Changes` (expanded unless toggled), `false` for `All files`
-/// (collapsed unless toggled); `toggled` holds the paths flipped from that default.
-/// Single-child directories fold into their child; directories sort before files,
-/// alphabetically within a parent.
+/// Flatten `entries` into visible rows; `toggled` holds directories flipped from `default_expanded`.
 pub fn build<S: BuildHasher>(
     entries: &[Entry],
     toggled: &HashSet<String, S>,
@@ -124,9 +93,7 @@ pub fn build<S: BuildHasher>(
     rows
 }
 
-/// Insert `entry` at `index` into the tree, creating directories along the way. A directory
-/// placeholder (`is_dir`) creates its node and marks it ignored, holding no file — its
-/// children arrive later when the app expands it.
+/// Insert `entry` into the tree, creating its directories; a placeholder marks its node ignored.
 fn insert(root: &mut Dir, entry: &Entry, index: usize) {
     let mut segments: Vec<&str> = entry.path.split('/').filter(|s| !s.is_empty()).collect();
     if entry.is_dir {
@@ -138,9 +105,11 @@ fn insert(root: &mut Dir, entry: &Entry, index: usize) {
         return;
     }
     let Some(base) = segments.pop() else { return };
+    let changed = entry.annotation.is_some();
     let mut cur = root;
     for seg in segments {
         cur = cur.dirs.entry(seg.to_string()).or_default();
+        cur.has_change |= changed;
     }
     cur.files.insert(base.to_string(), index);
 }
@@ -165,7 +134,7 @@ fn flatten<S: BuildHasher>(
             rows.push(Row {
                 depth,
                 name: display,
-                kind: RowKind::Dir { path: path.clone(), expanded },
+                kind: RowKind::Dir { path: path.clone(), expanded, has_change: node.has_change },
                 ignored: node.ignored,
             });
             if expanded {
@@ -178,9 +147,7 @@ fn flatten<S: BuildHasher>(
     }
 }
 
-/// Follow single-child directory links from `start`, joining names with `/`, returning the
-/// display name, full path, and the node where the chain stops (a real directory or a node
-/// holding a single file).
+/// Follow single-child directories from `start`: the joined name, path, and the node it stops at.
 fn compress<'a>(name: &str, path: String, start: &'a Dir) -> (String, String, &'a Dir) {
     let mut display = name.to_string();
     let mut path = path;
@@ -200,12 +167,7 @@ fn lone_file(node: &Dir) -> Option<(&String, &usize)> {
 }
 
 fn file_row(depth: usize, name: String, index: usize, entries: &[Entry]) -> Row {
-    Row {
-        depth,
-        name,
-        kind: RowKind::File { index, annotation: entries[index].annotation.clone() },
-        ignored: entries[index].ignored,
-    }
+    Row { depth, name, kind: RowKind::File { index }, ignored: entries[index].ignored }
 }
 
 fn join(prefix: &str, name: &str) -> String {
@@ -214,7 +176,7 @@ fn join(prefix: &str, name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Annotation, Entry, RowKind, build};
+    use super::{Entry, RowKind, build};
     use crate::model::{ChangeKind, ChangedFile};
     use std::collections::HashSet;
 
@@ -225,6 +187,9 @@ mod tests {
             additions: 1,
             deletions: 0,
             previous_path: None,
+            binary: false,
+            old_size: 0,
+            new_size: None,
         }
     }
 
@@ -232,8 +197,7 @@ mod tests {
         files.iter().map(Entry::from_changed).collect()
     }
 
-    /// Render the rows as `<depth>:<dir|file>:<name>` lines, for compact assertions. Uses the
-    /// `Changes` default (expanded unless toggled).
+    /// The rows as `<depth>:<dir|file>:<name>`, expanded unless toggled.
     fn shape(files: &[ChangedFile], collapsed: &HashSet<String>) -> Vec<String> {
         shape_rows(&build(&entries(files), collapsed, true))
     }
@@ -287,10 +251,6 @@ mod tests {
         // Sorted alphabetically: a.rs first → source index 1, then z.rs → index 0.
         assert_eq!(rows[0].file_index(), Some(1));
         assert_eq!(rows[1].file_index(), Some(0));
-        assert!(matches!(
-            &rows[0].kind,
-            RowKind::File { annotation: Some(Annotation { change: ChangeKind::Modified, .. }), .. }
-        ));
     }
 
     #[test]
@@ -306,49 +266,68 @@ mod tests {
         );
     }
 
+    fn plain(path: &str) -> Entry {
+        Entry { path: path.into(), annotation: None, ignored: false, is_dir: false }
+    }
+
+    fn has_change(row: &super::Row) -> bool {
+        matches!(row.kind, RowKind::Dir { has_change: true, .. })
+    }
+
     #[test]
-    fn an_unannotated_entry_renders_without_a_marker() {
-        // An `All files` entry from a bare path renders without a marker or stats.
-        let entry = Entry {
-            path: "a.rs".into(),
-            previous_path: None,
-            annotation: None,
-            ignored: false,
-            is_dir: false,
-        };
-        let rows = build(&[entry], &HashSet::new(), false);
-        assert!(matches!(rows[0].kind, RowKind::File { annotation: None, .. }));
+    fn a_directory_row_marks_a_change_beneath_it() {
+        // One changed file among unchanged siblings marks the folder.
+        let mut es = entries(&[file("src/ui.rs")]);
+        es.push(plain("src/app.rs"));
+        es.push(plain("docs/a.md"));
+        es.push(plain("docs/b.md"));
+        let rows = build(&es, &HashSet::new(), false);
+        assert_eq!(shape_rows(&rows), ["0:dir:docs", "0:dir:src"]);
+        assert!(!has_change(&rows[0]), "docs/ holds no change");
+        assert!(has_change(&rows[1]), "src/ holds ui.rs");
+
+        // The mark is on the row in both states.
+        let toggled: HashSet<String> = ["src".to_string()].into_iter().collect();
+        let rows = build(&es, &toggled, false);
+        assert_eq!(shape_rows(&rows), ["0:dir:docs", "0:dir:src", "1:file:app.rs", "1:file:ui.rs"]);
+        assert!(has_change(&rows[1]), "expanded src/ still carries the mark");
+
+        // A zero-line change of any kind (a pure rename, a binary) still counts.
+        let mut zero = file("bin/x.png");
+        zero.kind = ChangeKind::Renamed;
+        zero.additions = 0;
+        let mut es = vec![Entry::from_changed(&zero)];
+        es.push(plain("bin/y.png"));
+        let rows = build(&es, &HashSet::new(), false);
+        assert!(has_change(&rows[0]), "a zero-line annotation marks the folder");
+
+        // A change deep in a subtree marks every ancestor folder row.
+        let mut es = entries(&[file("a/b/deep.rs")]);
+        es.push(plain("a/top.rs"));
+        es.push(plain("a/b/other.rs"));
+        let toggled: HashSet<String> = ["a".to_string()].into_iter().collect();
+        let rows = build(&es, &toggled, false);
+        assert_eq!(shape_rows(&rows), ["0:dir:a", "1:dir:b", "1:file:top.rs"]);
+        assert!(has_change(&rows[0]) && has_change(&rows[1]), "a/ and a/b/ both marked");
     }
 
     fn ignored_dir(path: &str) -> Entry {
-        Entry {
-            path: path.into(),
-            previous_path: None,
-            annotation: None,
-            ignored: true,
-            is_dir: true,
-        }
+        Entry { path: path.into(), annotation: None, ignored: true, is_dir: true }
     }
 
     #[test]
     fn an_ignored_dir_placeholder_renders_as_a_collapsed_ignored_row() {
-        // A wholly-ignored directory shows as one dimmed dir row, with no children until the
-        // app loads them on expand.
+        // A wholly ignored directory is one dimmed row until expanded.
         let rows = build(&[ignored_dir("target")], &HashSet::new(), false);
         assert_eq!(rows.len(), 1);
         assert!(rows[0].ignored, "the placeholder row is marked ignored (dimmed)");
-        assert!(matches!(rows[0].kind, RowKind::Dir { expanded: false, .. }));
+        assert!(matches!(rows[0].kind, RowKind::Dir { expanded: false, has_change: false, .. }));
     }
 
     #[test]
     fn an_ignored_file_marks_its_row_ignored() {
-        let entry = Entry {
-            path: "build.log".into(),
-            previous_path: None,
-            annotation: None,
-            ignored: true,
-            is_dir: false,
-        };
+        let entry =
+            Entry { path: "build.log".into(), annotation: None, ignored: true, is_dir: false };
         let rows = build(&[entry], &HashSet::new(), false);
         assert!(rows[0].ignored, "an ignored file row is dimmed");
         assert!(matches!(rows[0].kind, RowKind::File { .. }));

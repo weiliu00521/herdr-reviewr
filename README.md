@@ -1,3 +1,14 @@
+<div align="center">
+  <sup>Special thanks to:</sup>
+  <br><br>
+  <a href="https://getmoshi.app/?utm_source=herdr-reviewr&utm_medium=readme&utm_campaign=sponsor"><img alt="Moshi" width="120" src="assets/sponsors/moshi.svg"></a>
+
+### [Moshi: Terminals weren’t made for phones. Moshi is.](https://getmoshi.app/?utm_source=herdr-reviewr&utm_medium=readme&utm_campaign=sponsor)
+[A mobile terminal designed for AI coding agents.](https://getmoshi.app/?utm_source=herdr-reviewr&utm_medium=readme&utm_campaign=sponsor)<br>
+
+  <hr />
+</div>
+
 # herdr-reviewr
 
 [![CI](https://github.com/persiyanov/herdr-reviewr/actions/workflows/ci.yml/badge.svg)](https://github.com/persiyanov/herdr-reviewr/actions/workflows/ci.yml)
@@ -25,18 +36,18 @@ One persistent pane, pointed at a git worktree:
 - **Search** — fuzzy file names and live code grep across the worktree, powered by [fff](https://github.com/dmtrKovalenko/fff).
 - **Find in file** — search the open file and step between every match.
 - **PR view** — the branch's pull request in the pane, read-only.
-- **Markdown preview** — flip a `.md` file between source and rendered view.
-- **Themes** — 18 palettes in dark and light.
+- **Markdown review** — flip a `.md` file to rendered with `m`.
+- **Themes** — 20 palettes in dark and light.
 
 It never edits your worktree and sends nothing on its own. The **PR** tab reads GitHub,
 GitLab, or Azure DevOps and never posts.
 
 ## Requirements
 
-- **herdr ≥ 0.7.5** (the plugin system).
+- **herdr ≥ 0.9.3** (the plugin system and its event socket).
 - **git** on `PATH`.
 - A **truecolor** terminal with Unicode box-drawing.
-- **macOS or Linux.**
+- **macOS, Linux, or Windows.**
 - **`gh`** (GitHub), **`glab`** (GitLab), or **`az`** (Azure DevOps, with the `azure-devops` extension), authenticated. Only the **PR** tab needs one.
 
 ## Install
@@ -119,14 +130,16 @@ The keys below are defaults. You can rebind every action, even to several keys a
 | `→` `←` | Expand / collapse, or scroll sideways |
 | `/` | Search files and code |
 | `Ctrl+F` | Find in file |
+| `:` | Jump to a line number (`:0` first, `:$` last) |
 | `w` | Toggle line wrap |
-| `m` | Preview markdown file |
+| `m` | Flip markdown between rendered and source |
 | `p` | Rotate navigator |
 | `z` | Hide / show navigator |
 | `<` `>` | Grow / shrink navigator |
 | `r` | Refresh |
 | `?` | Open shortcuts helper |
-| `q` | Quit |
+| `q` | Quit (asks first when comments are unsent) |
+| `Q` | Quit and drop unsent comments, when asked |
 
 **Reviewing** (in the diff)
 
@@ -169,8 +182,8 @@ links, and scroll with the wheel.
 ## The three tabs
 
 - **Changes** — the active scope's changed files with `+/-` stats and totals in the header.
-- **All files** — any file's current content from the whole worktree, comments too. Ignored
-  paths show dimmed.
+- **All files** — any file's current content from the whole worktree, comments too. A collapsed
+  folder with a changed file under it shows a dot. Ignored paths show dimmed.
 - **PR** — a read-only mirror of the branch's pull request (GitHub, Azure DevOps) or merge
   request (GitLab): state, checks, description, and comments, rendered as markdown. reviewr
   never writes to the forge.
@@ -198,7 +211,6 @@ CLI flags on the pane command:
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--poll <ms>` | `2000` | worktree poll interval (min `200`) |
 | `--base <ref>` | auto | base for `branch` scope, any rev, overrides the pick |
 | `--theme <name>` | `catppuccin` | UI + syntax theme (see below) |
 | `--wrap <on\|off>` | `on` | soft-wrap long diff lines (`w` toggles at runtime) |
@@ -210,14 +222,14 @@ Everything else lives in reviewr's config file:
 ```
 
 Create it if missing. It is reviewr's file. Settings in herdr's `~/.config/herdr/config.toml`
-never reach it. reviewr re-reads it on every refresh and toggle, so edits apply without a
-relaunch.
+never reach it. reviewr re-reads it whenever you save it, so edits apply without a relaunch.
 
 The file accepts these keys:
 
 ```toml
 theme = "tokyo-night"
 default_scope = "branch"
+markdown_view = "rendered"
 navigator_position = "right"
 toggle_placement = "overlay"
 toggle_direction = "down"
@@ -231,7 +243,7 @@ select  = ["v", "ㅍ"]
 ```
 
 A missing file or omitted key uses its default. An invalid file is rejected whole — the pane
-shows the error and recovers on the next refresh after you fix it.
+shows the error and recovers as soon as you save the fix.
 
 ### Theme
 
@@ -244,11 +256,23 @@ theme = "tokyo-night"
 `--theme` overrides the file. Match your terminal's light or dark background. Available:
 
 - **Dark:** `catppuccin`, `catppuccin-frappe`, `catppuccin-macchiato`, `dracula`, `nord`,
-  `gruvbox`, `one-dark`, `solarized`, `monokai`, `tokyo-night`, `rose-pine`.
+  `gruvbox`, `one-dark`, `solarized`, `monokai`, `tokyo-night`, `rose-pine`,
+  `ayu`, `everforest`.
 - **Light:** `catppuccin-latte`, `gruvbox-light`, `one-light`, `solarized-light`,
   `github-light`, `tokyo-night-day`, `rose-pine-dawn`.
 
-Names match herdr's where both ship a palette.
+Names and accents match herdr's where both ship a palette, so focus in the pane matches herdr's
+frame. Every color stays readable on whatever sits behind it.
+
+### Markdown view
+
+Markdown opens as source. `m` flips to rendered, and every markdown file you open in the pane
+follows until you press `m` again. `markdown_view = "rendered"` opens it rendered from the
+start:
+
+```toml
+markdown_view = "rendered"
+```
 
 ### Navigator position
 
@@ -264,16 +288,18 @@ back.
 
 ### Base branch
 
-The **branch** scope diffs against the merge-base with your repo's default branch, the one
-`origin/HEAD` names. The header shows the resolved base, `vs main`.
+The **branch** scope diffs against the merge-base with your repo's default branch, with or
+without a remote. The header shows the resolved base, `vs main`.
 
 When the trunk is something else, or you review a stacked branch, press `B` (or click the
-base name) and pick the branch. The pick is stored for this worktree and holds until you
-pick again. Other worktrees on the same clone keep their own pick. Choosing the default
-branch records that name.
+base name) and pick the branch. Every branch is a row with its age, and a row says when it
+is the open PR's target (`pr base`), the repo's `default`, or the branch checked out here
+(`current`). Type to narrow the list, fuzzily. The pick is stored for this worktree and holds
+until you pick again. Other worktrees on the same clone keep their own pick. Pick the default
+branch to go back to it.
 
-You can also type any revision, like `HEAD~2`, a tag, or a SHA prefix. The header shows what
-resolved: `vs HEAD~2 (a1b2c3d)`.
+You can also type any revision, like `HEAD~2`, a tag, or a SHA prefix. It appears as one more
+row under the matches, and the header shows what resolved: `vs HEAD~2 (a1b2c3d)`.
 
 `--base <ref>` sets the base for this pane. It wins over the pick and disables the picker.
 
@@ -282,12 +308,12 @@ resolved: `vs HEAD~2 (a1b2c3d)`.
 `e` opens the file at the line you're on, or the navigator's selected file. On a line you have
 already commented, `e` edits the comment instead.
 
-Set `$EDITOR` (or `$VISUAL`) and reviewr opens it at the right line. It knows vim, neovim,
-helix, emacs, nano, VS Code and its forks, Zed, Sublime Text, JetBrains, and the rest of the
-usual set.
+Set `$EDITOR` (or `$VISUAL`) and reviewr opens it at the right line. With neither set, it opens
+the editor git uses (`core.editor`). It knows vim, neovim, helix, emacs, nano, VS Code and its
+forks, Zed, Sublime Text, JetBrains, Notepad++, and the rest of the usual set.
 
 A terminal editor takes the pane, and reviewr refreshes when you quit it. A window editor opens
-its own window, so the diff stays up and your save turns up in it on the next poll.
+its own window, so the diff stays up and your save shows up in it as soon as you save.
 
 Write the command yourself when you need to. `{file}` and `{line}` are reviewr's, everything
 else is your editor's:
@@ -295,6 +321,21 @@ else is your editor's:
 ```toml
 editor = "code -g {file}:{line}"
 ```
+
+### URL opener
+
+`o` and link clicks open URLs with `open` (macOS), `xdg-open` (Linux), or the default browser
+(Windows). Under `herdr --remote` that runs on the server, so point `url_opener` at a command
+that reaches your browser:
+
+```toml
+url_opener = "browser-bridge --new-tab {url}"
+```
+
+It reads like the `editor` key: quotes group words, and `{url}` goes where you put it, or at the
+end. The URL always arrives as one argument, never through a shell. So don't use
+`ssh host open {url}`: ssh hands its arguments to the remote shell, where a crafted link could run
+commands.
 
 ### Keybindings
 
@@ -321,7 +362,7 @@ The action names and their defaults:
 | `base-pick` / `commit-pick` | `B` / `G` |
 | `tab-changes` / `tab-all-files` / `tab-pr` | `1` / `2` / `3` |
 | `wrap` | `w` |
-| `preview` | `m` |
+| `rendered` | `m` |
 | `navigator-position` | `p` |
 | `navigator-hide` | `z` |
 | `navigator-grow` / `navigator-shrink` | `<` / `>` |
@@ -332,12 +373,14 @@ The action names and their defaults:
 | `comments` | `l` |
 | `search` | `/` |
 | `find` | `ctrl+f` |
+| `goto-line` | `:` |
 | `keys` | `?` |
 | `send` | `s`, `S` |
 | `copy` | `y`, `Y` |
 | `open-pr` | `o` |
 | `refresh` | `r` |
 | `quit` | `q` |
+| `quit-discard` | `Q` |
 
 A key is one printable character, or a `ctrl+`/`alt+` chord like `ctrl+f`. `Tab`, `Esc`, and
 `Enter` are fixed. Keys still type normally in the comment box.
@@ -345,7 +388,8 @@ A key is one printable character, or a `ctrl+`/`alt+` chord like `ctrl+f`. `Tab`
 ### Forge repositories and hosts
 
 The PR tab reads `upstream` when you have one, otherwise `origin`. A standard fork clone works
-without setup.
+without setup. Checking out a contributor PR (`gh pr checkout`, `glab mr checkout`) in an
+upstream clone attaches it too.
 
 GitHub.com, GitLab.com, dev.azure.com, and the `*.visualstudio.com` organization hosts work
 without configuration. For one self-hosted instance per forge, set its bare hostname:
@@ -400,9 +444,10 @@ A layout places reviewr like any other program. Give one pane the command:
 command = "herdr-reviewr"
 ```
 
-That pane is a full reviewr pane. The install links the binary at `~/.local/bin/herdr-reviewr`
-and at `~/.local/state/herdr/plugins/persiyanov.reviewr/bin/herdr-reviewr`. Use the long path
-if `~/.local/bin` is not on your `PATH`.
+That pane is a full reviewr pane. On macOS and Linux, the install links the binary at
+`~/.local/bin/herdr-reviewr` and at
+`~/.local/state/herdr/plugins/persiyanov.reviewr/bin/herdr-reviewr`. Use the long path if
+`~/.local/bin` is not on your `PATH`.
 
 A layout hook can also invoke the actions, once its panes are in place:
 
@@ -426,16 +471,27 @@ The known constraints:
 - **Box-drawing glyphs required**, but no Nerd Font.
 
 **Platform**
-- **macOS and Linux only** — no Windows.
 - **Clipboard export** uses `pbcopy`, `wl-copy`, `xclip`, or `xsel`. With none installed it
-  says so, and **Send** still works.
+  says so, and **Send** still works. Windows writes the clipboard directly.
+- **Windows: one process per pane** — herdr reports a single process for each Windows pane. A
+  reviewr you start by hand inside a PowerShell pane doesn't count as a reviewr pane, so toggle
+  opens one beside it.
+- **Windows: the launch folder** — a PowerShell pane may report the folder it started in, not
+  the one you `cd`'d to. Toggle can open reviewr on the launch folder.
+- **Windows: no stable launch path** — layouts reference the plugin's own `bin` folder, since
+  the `~/.local` links need symlink rights Windows doesn't grant by default.
+- **Network filesystems send no file events** — on macOS and Linux reviewr checks them every
+  five seconds instead. On Windows a network drive or a `\\wsl$` path can miss edits, so press
+  `r` to refresh.
 
 **herdr coupling**
 - **Send needs an agent in the workspace** — one agent takes the comments straight away, and
   several open a picker so you choose. With no agent, Send says so and keeps your comments.
-- **last turn relies on polling** (2 s default) — a turn that starts and finishes inside one
-  poll is missed, and the scope shows everything since the last *observed* turn start, your
-  own edits included.
+- **Send refuses an agent at a permission prompt** — the prompt would drop the paste. Your
+  comments stay, so answer it and send again. A working agent takes them as usual.
+- **last turn is complete or empty** — when the agent's first write lands just as its turn
+  starts, reviewr can't tell it apart from the snapshot. The scope then shows nothing for that
+  turn and says why, rather than part of it.
 
 **PR tab (GitHub, GitLab, and Azure DevOps)**
 - **Read-only** — needs the forge's authenticated CLI (`gh`, `glab`, or `az`) and a
@@ -447,6 +503,13 @@ The known constraints:
 - **Mirrors the branch's *open* PR or MR** — merged or closed shows as history. Each comment
   surface caps at its newest 100 rows, with a `+more` marker naming the forge when there is
   more.
+
+**Refreshes**
+- **A pane in a background tab waits** — it picks up changes 30 seconds after they happen,
+  and at once when you switch back to it.
+- **Renames can pair differently for a moment** — after an edit reviewr re-reads only the
+  files that changed, so a rename may match a different file than a full read would. Press
+  `r` to read everything again.
 
 **Review model**
 - **Comments are in-memory and single-session** — closing the pane loses any you haven't sent
@@ -485,12 +548,14 @@ herdr plugin link .
 
 Structured (JSON) export, a side-by-side split view, mark-file-reviewed,
 named-key notation for keybindings, OSC light/dark theme autodetect, more themes
-(`kanagawa`, `vesper`, `everforest`, `ayu`, a dark `github`), a `terminal`-following palette,
+(`kanagawa`, `vesper`, a dark `github`), a `terminal`-following palette,
 and OSC 52 clipboard.
 
-## Design
+## Sponsors
 
-Change specs live in [`docs/specs/`](docs/specs/), one folder per change.
+reviewr is built and maintained by one person. If it saves you review time, you can
+[sponsor its development](https://github.com/sponsors/persiyanov). Company sponsors get their
+logo here.
 
 ## License
 
@@ -503,3 +568,5 @@ Bundled `.tmTheme` syntax files in `assets/`, each under its own license:
 - [Catppuccin Mocha](https://github.com/catppuccin/bat) — MIT.
 - [Tokyo Night](https://github.com/folke/tokyonight.nvim) (`tokyo-night`, `tokyo-night-day`) — Apache-2.0.
 - [Rosé Pine](https://github.com/rose-pine/tm-theme) (`rose-pine`, `rose-pine-dawn`) — MIT.
+- [ayu](https://github.com/dempfi/ayu) (`ayu`) — MIT, converted from its Sublime color scheme.
+- [Everforest](https://github.com/sainnhe/everforest) (`everforest`) — MIT, built from its palette and highlight groups.

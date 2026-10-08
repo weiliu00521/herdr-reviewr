@@ -1,9 +1,4 @@
-//! Read-only GitLab access: the merge request's identity, state, pipelines, and discussions.
-//!
-//! The GitLab provider behind `src/forge.rs`. It follows the
-//! neutral resolution contract in — the branch's forge names list
-//! merge requests by `source_branch` — through `glab api` REST calls, and fills the
-//! same normalized [`PrSnapshot`] the GitHub provider does. It never writes to GitLab.
+//! The read-only GitLab provider behind `src/forge.rs`, through `glab api`.
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -12,7 +7,8 @@ use serde_json::Value;
 
 use crate::forge::{
     AssocPr, Association, Check, CheckStatus, Comment, CommentKind, Merge, PrFetchInput,
-    PrSnapshot, PrState, PrView, Sync, finish_comments, prose_row, push_unique, upsert_latest,
+    PrSnapshot, PrState, PrView, Reply, Sync, finish_comments, prose_row, push_unique,
+    upsert_latest,
 };
 
 /// Read GitLab for one already-derived input. Degradation stays in-band for the PR tab.
@@ -33,8 +29,7 @@ pub(crate) fn fetch(
 enum GlabError {
     NoGlab,
     NotAuthed,
-    /// The endpoint answered 404 or 403 — the addressed object is unknown or unreadable.
-    /// GitLab answers 404 for private objects, so the two are one state.
+    /// A 404 or 403: GitLab answers 404 for private objects, so the two are one state.
     Unavailable(String),
     LocalGit(String),
     Other(String),
@@ -58,8 +53,7 @@ fn died(surface: &str) -> GlabError {
     GlabError::Other(format!("{surface} read panicked"))
 }
 
-/// Fold an unreadable optional surface to an empty payload: the fetch stands on what it
-/// has instead of failing the whole view.
+/// An unreadable optional surface reads as empty instead of failing the fetch.
 fn optional_surface(result: Result<Value, GlabError>) -> Result<Value, GlabError> {
     match result {
         Err(GlabError::Unavailable(_)) => Ok(Value::Null),
@@ -67,10 +61,7 @@ fn optional_surface(result: Result<Value, GlabError>) -> Result<Value, GlabError
     }
 }
 
-/// The `glab` argument list for one explicitly hosted API read. `--hostname` pins the
-/// instance, so an inherited `GITLAB_HOST` override can never redirect the fetch
-/// `--include` keeps the response headers, which carry the pagination
-/// totals; a read that ignores them simply drops them.
+/// One API read's argv: `--hostname` beats an inherited `GITLAB_HOST`, `--include` keeps page totals.
 fn glab_args(host: &str, endpoint: &str) -> Vec<String> {
     vec![
         "api".to_string(),
@@ -91,7 +82,7 @@ fn glab_raw(
     let mut cmd = crate::proc::command("glab");
     cmd.current_dir(repo).args(glab_args(host, endpoint));
     crate::forge::run_provider(
-        &mut cmd,
+        cmd,
         cancelled,
         GlabError::NoGlab,
         classify_failure,
@@ -109,8 +100,7 @@ fn glab_api(
     glab_api_paged(repo, host, endpoint, cancelled).map(|(_, value)| value)
 }
 
-/// Run several `glab api` reads concurrently, returning their results in call order. Wall-clock
-/// is the slowest single read. Callers stay bounded: the branch names are capped upstream.
+/// Run several `glab api` reads concurrently, results in call order.
 fn glab_api_fan_out(
     repo: &Path,
     host: &str,
@@ -126,8 +116,7 @@ fn glab_api_fan_out(
     })
 }
 
-/// Run one `glab api -i` read and parse the `x-total-pages` header plus the JSON body.
-/// The body is the text after the last blank line — GitLab returns compact one-line JSON.
+/// Run one `glab api -i` read: its `x-total-pages` and its JSON body.
 fn glab_api_paged(
     repo: &Path,
     host: &str,
@@ -140,9 +129,7 @@ fn glab_api_paged(
     Ok((total_pages, value))
 }
 
-/// Split a `--include` response into the `x-total-pages` header value and the JSON body.
-/// The body is the text after the last blank line — GitLab returns compact one-line JSON,
-/// and raw newlines cannot appear inside a JSON string.
+/// Split a `--include` response into `x-total-pages` and the body after the last blank line.
 fn split_headers(out: &str) -> (Option<u64>, &str) {
     // Header lines end with CRLF; the blank separator line is then `\r\n\r\n` or `\n\n`.
     let at = out.rfind("\r\n\r\n").or_else(|| out.rfind("\n\n"));
@@ -157,8 +144,7 @@ fn split_headers(out: &str) -> (Option<u64>, &str) {
     (total_pages, body.trim())
 }
 
-/// Map a failed `glab`'s stderr to a degraded state by its wording — like `gh`, `glab` has
-/// no stable exit codes for these. An unrecognised failure is `Other` → a transient `Error`.
+/// A failed `glab`'s state by stderr wording; it has no stable exit codes.
 fn classify_failure(stderr: &str) -> GlabError {
     let s = stderr.to_lowercase();
     if crate::forge::reports_status(&s, 401)
@@ -166,8 +152,7 @@ fn classify_failure(stderr: &str) -> GlabError {
         || s.contains("authentication")
         || s.contains("glab auth login")
         || s.contains("no token")
-        // GitLab answers an under-scoped token with 403 `insufficient_scope`; only a
-        // re-login with the right scopes unblocks it.
+        // An under-scoped token: only a re-login unblocks it.
         || s.contains("insufficient_scope")
     {
         GlabError::NotAuthed
@@ -184,47 +169,33 @@ fn fetch_inner(
     target: &crate::git::RepoTarget,
     cancelled: &AtomicBool,
 ) -> Result<PrView, GlabError> {
-    let host = target.host();
-    let target_path = crate::forge::urlencode(&target.full_path());
-
-    let head = input.local.head_oid.as_deref();
-    // A fork clone: `origin` is the fork, the target is upstream. Both projects are
-    // asked, and upstream's pick outranks the fork's own.
-    let fork_path = crate::forge::fork_repository(input.origin_repository.as_ref(), target)
-        .map(|origin| crate::forge::urlencode(&origin.full_path()));
-    let Some((iid, project_path)) = associate_by_branch(
-        repo,
-        host,
-        &target_path,
-        fork_path.as_deref(),
-        &input.local.names,
-        head,
-        cancelled,
-    )?
-    else {
-        return Ok(PrView::NoPr);
+    // A `glab mr checkout` pin outranks the lookup, unless GitLab no longer resolves it.
+    let (mr, iid, project) = if let Some(pin) = input.local.pin_on(crate::git::Forge::GitLab)
+        && let Some(mr) = pin_outcome(read_mr(repo, &pin.repo, pin.number, cancelled))?
+    {
+        (mr, pin.number, &pin.repo)
+    } else {
+        let Some((iid, project)) = associate_by_branch(repo, input, target, cancelled)? else {
+            return Ok(PrView::NoPr);
+        };
+        let Some(mr) = read_mr(repo, project, iid, cancelled)? else {
+            return Ok(PrView::NoPr);
+        };
+        (mr, iid, project)
     };
-
-    let mr =
-        glab_api(repo, host, &format!("projects/{project_path}/merge_requests/{iid}"), cancelled)?;
-    if mr["iid"].as_u64().is_none() {
-        return Ok(PrView::NoPr);
-    }
-    // Sync compares the fetch's pinned HEAD to the MR head, so a checkout or commit landing
-    // mid-fetch never pairs one branch's MR with another branch's count.
+    let host = project.host();
+    let project_path = crate::forge::urlencode(&project.full_path());
+    // Against the pinned HEAD, so a mid-fetch checkout never mixes two branches.
     let mr_head = mr["sha"].as_str().unwrap_or_default();
     let sync = crate::forge::local_sync(repo, input.local.head_oid.as_deref(), mr_head)
         .map_err(|error| GlabError::LocalGit(error.0))?;
 
-    // The three detail surfaces are independent reads; they run concurrently so the
-    // fetch's wall clock is the slowest call, not the sum.
+    // The three surfaces read concurrently.
     let target_path = project_path.as_str();
     let (discussions, approvals, checks) = std::thread::scope(|scope| {
         let discussions =
             scope.spawn(|| newest_discussions(repo, host, target_path, iid, cancelled));
         let approvals = scope.spawn(|| {
-            // An unavailable approvals surface contributes no review rows instead of
-            // failing the whole view.
             optional_surface(glab_api(
                 repo,
                 host,
@@ -249,14 +220,12 @@ fn fetch_inner(
         checks,
         &rows,
         &approvals,
-        discussions_capped || jobs_capped,
+        discussions_capped,
+        jobs_capped,
     ))))
 }
 
-/// The newest comment discussions. GitLab returns discussions oldest-first with no sort
-/// control, so the newest rows live on the last pages: read `x-total-pages`, then fetch the
-/// final two pages. Each page keeps only its comment discussions before the cap, so a stream
-/// of system events never spends the surface's 100 slots.
+/// The newest comment discussions, from the last two pages: GitLab lists oldest first.
 fn newest_discussions(
     repo: &Path,
     host: &str,
@@ -268,14 +237,11 @@ fn newest_discussions(
     let (total_pages, first) = glab_api_paged(repo, host, &format!("{base}&page=1"), cancelled)?;
     let raw_first = first.as_array().map_or(0, Vec::len);
     let page1 = comment_discussions(first);
-    // GitLab omits `x-total-pages` past ~10k rows. With no total the newest pages are
-    // unreachable, so the oldest page stands in — a capped prefix, never presented as complete.
+    // Past ~10k rows GitLab omits the total, so page 1 stands in, marked capped.
     if total_pages.is_none() && raw_first >= crate::forge::SURFACE_CAP {
         return Ok((page1, true));
     }
     let total = total_pages.unwrap_or(1).max(1);
-    // The endpoint returns oldest-first with no sort control, so the newest rows live on the
-    // last pages. Read them concurrently (each surface reads its newest 100 rows).
     let endpoints: Vec<String> = discussion_tail_pages(total)
         .into_iter()
         .map(|page| format!("{base}&page={page}"))
@@ -287,14 +253,12 @@ fn newest_discussions(
     Ok(assemble_discussions(page1, total, later))
 }
 
-/// The page numbers beyond page 1 to fetch — the last two pages, which hold the newest rows.
-/// A single-page thread needs none.
+/// The last two pages, past page 1.
 fn discussion_tail_pages(total: u64) -> Vec<u64> {
     [total.saturating_sub(1), total].into_iter().filter(|page| *page >= 2).collect()
 }
 
-/// Move a discussions response into its comment discussions, dropping system-only and empty
-/// threads so the cap counts what actually renders (`merge_comments`).
+/// The response's discussions that render, so the cap counts only those.
 fn comment_discussions(response: Value) -> Vec<Value> {
     match response {
         Value::Array(rows) => rows.into_iter().filter(|d| comment_root(d).is_some()).collect(),
@@ -302,91 +266,157 @@ fn comment_discussions(response: Value) -> Vec<Value> {
     }
 }
 
-/// Keep the newest 100 comment discussions from the fetched pages, and report whether any were
-/// dropped. Rows arrive oldest-first. The fetched set is page 1 plus the last two pages, so it is
-/// contiguous through `total == 3`; beyond that an unread middle separates page 1, and the fetch
-/// reports itself truncated.
+/// The newest 100 of the fetched discussions, and whether any were dropped or left unread.
 fn assemble_discussions(page1: Vec<Value>, total: u64, later: Vec<Value>) -> (Vec<Value>, bool) {
-    // Oldest-first throughout: page 1 leads the fetched run, the tail pages follow. Page 1 is
-    // already in hand, and a page of system events can filter down to nothing, so keeping it
-    // spends the surface's slots on real comments instead of leaving them empty. Rows carry
-    // their own timestamps and render newest-first, so an unread middle shows as a gap, never
-    // as the wrong order.
+    // Page 1 fills slots a filtered-down tail leaves empty; an unread middle shows as a gap.
     let mut pool = page1;
     pool.extend(later);
-    // Pages between the first and the tail go unread past three, and a pool over the cap is
-    // itself a prefix.
+    // Past three pages a middle goes unread.
     let truncated = total > 3 || pool.len() > crate::forge::SURFACE_CAP;
     (crate::forge::newest_capped(pool), truncated)
 }
 
-/// Ask GitLab for the branch's merge requests: one `source_branch` listing per name
-/// against the target project — and the fork project on a fork clone — with the project
-/// lookups that prove each MR's source, all in one concurrent wave
-/// Returns the picked MR and the project path it lives in;
-/// the target's pick outranks the fork's.
-fn associate_by_branch(
+/// One merge request's detail. `None` when the response names no merge request.
+fn read_mr(
     repo: &Path,
-    host: &str,
-    target_path: &str,
-    fork_path: Option<&str>,
-    names: &[String],
-    head: Option<&str>,
+    project: &crate::git::RepoTarget,
+    iid: u64,
     cancelled: &AtomicBool,
-) -> Result<Option<(u64, String)>, GlabError> {
-    let mut endpoints: Vec<String> = vec![format!("projects/{target_path}")];
-    if let Some(fork) = fork_path {
-        endpoints.push(format!("projects/{fork}"));
+) -> Result<Option<Value>, GlabError> {
+    let path = crate::forge::urlencode(&project.full_path());
+    let mr = glab_api(
+        repo,
+        project.host(),
+        &format!("projects/{path}/merge_requests/{iid}"),
+        cancelled,
+    )?;
+    Ok(mr["iid"].as_u64().is_some().then_some(mr))
+}
+
+/// A pinned read's MR, or `None` to fall back to the lookup when the pin is stale.
+fn pin_outcome(read: Result<Option<Value>, GlabError>) -> Result<Option<Value>, GlabError> {
+    match read {
+        Err(GlabError::Unavailable(_)) => Ok(None),
+        read => read,
     }
-    endpoints.extend(branch_listings(target_path, names));
-    if let Some(fork) = fork_path {
-        endpoints.extend(branch_listings(fork, names));
+}
+
+/// The branch's merge request and its project, from one wave of listings and id lookups.
+fn associate_by_branch<'a>(
+    repo: &Path,
+    input: &'a PrFetchInput,
+    target: &'a crate::git::RepoTarget,
+    cancelled: &AtomicBool,
+) -> Result<Option<(u64, &'a crate::git::RepoTarget)>, GlabError> {
+    let heads = &input.local.heads;
+    let names = input.local.head_names();
+    if names.is_empty() {
+        return Ok(None);
     }
-    let mut responses = glab_api_fan_out(repo, host, &endpoints, cancelled).into_iter();
-    // The target project's numeric id — the source filter every listed MR must match
-    // (a stranger's same-named fork branch never attaches).
-    let project = responses.next().transpose()?.unwrap_or(Value::Null);
-    let Some(target_id) = project["id"].as_u64() else {
-        return Err(GlabError::Other("project lookup returned no id".to_string()));
-    };
-    let fork_id = match fork_path {
-        // An unreadable fork project proves nothing and never fails the fetch: the
-        // upstream lookup still runs, it just cannot admit anything fork-sourced.
-        Some(_) => match responses.next() {
-            Some(Ok(project)) => project["id"].as_u64(),
-            Some(Err(GlabError::Unavailable(_))) | None => None,
-            Some(Err(error)) => return Err(error),
-        },
-        None => None,
-    };
+    let head = input.local.head_oid.as_deref();
+    // On a fork clone both projects are asked; upstream's pick wins.
+    let fork = crate::forge::fork_repository(input.origin_repository.as_ref(), target);
+    let projects = id_projects(target, fork, heads);
+    let path = |project: &crate::git::RepoTarget| crate::forge::urlencode(&project.full_path());
+    let mut endpoints: Vec<String> =
+        projects.iter().map(|project| format!("projects/{}", path(project))).collect();
+    endpoints.extend(branch_listings(&path(target), &names));
+    if let Some(fork) = fork {
+        endpoints.extend(branch_listings(&path(fork), &names));
+    }
+    let mut responses = glab_api_fan_out(repo, target.host(), &endpoints, cancelled).into_iter();
+    let ids = read_ids(&projects, &mut responses)?;
     let target_rows: Vec<_> = responses.by_ref().take(2 * names.len()).collect();
-    // On a fork clone the upstream lookup keeps only fork-sourced MRs — upstream's own
-    // same-named branch is a stranger's.
-    let assoc = collect_assoc(target_rows, |source| match fork_path {
-        Some(_) => fork_id.is_some() && source == fork_id,
-        None => source == Some(target_id),
-    })?;
-    let pick = crate::forge::resolve_pick(repo, &assoc, head)
-        .map_err(|error| GlabError::LocalGit(error.0))?;
-    if let Some(iid) = pick {
-        return Ok(Some((iid, target_path.to_string())));
+    let assoc = collect_assoc(target_rows, |node| mr_admitted(node, target, &ids, heads))?;
+    if let Some(iid) = crate::forge::resolve_pick(repo, &assoc, head)
+        .map_err(|error| GlabError::LocalGit(error.0))?
+    {
+        return Ok(Some((iid, target)));
     }
-    if let Some(fork) = fork_path {
+    if let Some(fork) = fork {
         let assoc =
-            collect_assoc(responses.collect(), |source| fork_id.is_some() && source == fork_id)?;
-        let pick = crate::forge::resolve_pick(repo, &assoc, head)
-            .map_err(|error| GlabError::LocalGit(error.0))?;
-        if let Some(iid) = pick {
-            return Ok(Some((iid, fork.to_string())));
+            collect_assoc(responses.collect(), |node| mr_admitted(node, fork, &ids, heads))?;
+        if let Some(iid) = crate::forge::resolve_pick(repo, &assoc, head)
+            .map_err(|error| GlabError::LocalGit(error.0))?
+        {
+            return Ok(Some((iid, fork)));
         }
     }
     Ok(None)
 }
 
-/// The per-name merge-request listings against `project`: an opened page apart from the
-/// created-ordered all-state page, both newest-created-first and capped at 20. The opened
-/// page keeps the shared resolver's open-before-history precedence whole when a reused
-/// branch name's history runs past the cap.
+/// The wave's leading id lookups; an unreadable non-target project just admits nothing.
+fn read_ids<'a>(
+    projects: &[&'a crate::git::RepoTarget],
+    responses: &mut impl Iterator<Item = Result<Value, GlabError>>,
+) -> Result<Vec<(&'a crate::git::RepoTarget, Option<u64>)>, GlabError> {
+    let Some((target, others)) = projects.split_first() else { return Ok(Vec::new()) };
+    let target_id = responses.next().transpose()?.and_then(|v| v["id"].as_u64());
+    let Some(target_id) = target_id else {
+        return Err(GlabError::Other("project lookup returned no id".to_string()));
+    };
+    let mut ids = vec![(*target, Some(target_id))];
+    for project in others {
+        let id = match responses.next() {
+            Some(Ok(v)) => v["id"].as_u64(),
+            Some(Err(GlabError::Unavailable(_))) | None => None,
+            Some(Err(error)) => return Err(error),
+        };
+        ids.push((*project, id));
+    }
+    Ok(ids)
+}
+
+/// A project's id as the association's lookups read it.
+fn project_id(
+    ids: &[(&crate::git::RepoTarget, Option<u64>)],
+    project: &crate::git::RepoTarget,
+) -> Option<u64> {
+    ids.iter().find(|(have, _)| have.is(project)).and_then(|(_, id)| *id)
+}
+
+/// Whether a listed MR's source project id and branch are one of the heads.
+fn mr_admitted(
+    node: &Value,
+    queried: &crate::git::RepoTarget,
+    ids: &[(&crate::git::RepoTarget, Option<u64>)],
+    heads: &[crate::git::Head],
+) -> bool {
+    let source = node["source_project_id"].as_u64();
+    let head_ref = node["source_branch"].as_str().unwrap_or_default();
+    let head_repo = if source.is_some() && source == project_id(ids, queried) {
+        crate::forge::HeadRepo::Queried
+    } else {
+        crate::forge::HeadRepo::Other(
+            ids.iter()
+                .filter(|(_, id)| source.is_some() && *id == source)
+                .map(|(project, _)| *project)
+                .collect(),
+        )
+    };
+    crate::forge::admits(heads, queried, head_ref, &head_repo)
+}
+
+/// The projects to look up ids for, target first: the fork and every head on the target's host.
+fn id_projects<'a>(
+    target: &'a crate::git::RepoTarget,
+    fork: Option<&'a crate::git::RepoTarget>,
+    heads: &'a [crate::git::Head],
+) -> Vec<&'a crate::git::RepoTarget> {
+    let mut projects = vec![target];
+    let candidates = fork.into_iter().chain(heads.iter().map(|head| &head.repo));
+    for project in candidates {
+        if project.forge() == target.forge()
+            && project.host() == target.host()
+            && !projects.iter().any(|have| have.is(project))
+        {
+            projects.push(project);
+        }
+    }
+    projects
+}
+
+/// Per name, an opened page and an all-state page, so history never buries an open MR.
 fn branch_listings(project: &str, names: &[String]) -> Vec<String> {
     names
         .iter()
@@ -403,11 +433,10 @@ fn branch_listings(project: &str, names: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Fold one project's listings into an association, keeping only MRs whose source project
-/// `allowed` admits. A 404 listing proves nothing and never fails the fetch
+/// One project's admitted MRs; a 404 listing proves nothing.
 fn collect_assoc(
     rows: Vec<Result<Value, GlabError>>,
-    allowed: impl Fn(Option<u64>) -> bool,
+    allowed: impl Fn(&Value) -> bool,
 ) -> Result<Association, GlabError> {
     let mut assoc = Association::default();
     for result in rows {
@@ -417,7 +446,7 @@ fn collect_assoc(
             Err(error) => return Err(error),
         };
         for node in v.as_array().into_iter().flatten() {
-            if !allowed(node["source_project_id"].as_u64()) {
+            if !allowed(node) {
                 continue;
             }
             let Some(mr) = assoc_mr(node) else { continue };
@@ -444,8 +473,7 @@ fn assoc_mr(node: &Value) -> Option<AssocPr> {
     })
 }
 
-/// The head pipeline's jobs as the checks list, one row per job — no pipeline is an empty
-/// list. Returns the rows and whether the job page was capped.
+/// The head pipeline's jobs as checks, and whether the page was capped.
 fn fetch_checks(
     repo: &Path,
     host: &str,
@@ -453,8 +481,7 @@ fn fetch_checks(
     mr: &Value,
     cancelled: &AtomicBool,
 ) -> Result<(Vec<Check>, bool), GlabError> {
-    // The MR detail names its own head pipeline, so the checks are the head's jobs rather than
-    // whichever pipeline ran last. No head pipeline is no checks.
+    // The head's pipeline, not whichever ran last.
     let pipeline = &mr["head_pipeline"];
     let Some(pipeline_id) = pipeline["id"].as_u64() else {
         return Ok((Vec::new(), false));
@@ -464,8 +491,7 @@ fn fetch_checks(
         Some(id) => id.to_string(),
         None => target_path.to_string(),
     };
-    // A fork MR's pipeline can be unreadable to the reviewer (private fork). An
-    // unreadable pipeline project shows an empty checks list instead of failing the view
+    // A private fork's pipeline shows no checks instead of failing the view.
     let (job_pages, jobs) = match glab_api_paged(
         repo,
         host,
@@ -491,9 +517,7 @@ fn fetch_checks(
     // A header-less response past the cap can only be reported as capped.
     let capped = job_pages.map_or(rows.len() >= crate::forge::SURFACE_CAP, |total| total > 1);
     if capped {
-        // The rollup reads the rows it has, so a prefix of a large pipeline could report a pass
-        // while an unread job failed. The pipeline states its own verdict, which stands in for
-        // the jobs left unread.
+        // A capped page could hide a failed job, so the pipeline's own verdict stands in.
         let status = pipeline_status(pipeline["status"].as_str().unwrap_or_default());
         upsert_latest(&mut checks, Check { name: "pipeline".to_string(), status });
     }
@@ -511,9 +535,7 @@ fn pipeline_status(status: &str) -> CheckStatus {
     }
 }
 
-/// Normalise one GitLab job status to a [`CheckStatus`]. An allowed-to-fail job leaves the
-/// pipeline green and the merge request mergeable, so its failure is a warning, never a
-/// failing check.
+/// A job's status; an allowed-to-fail job never fails.
 fn job_status(status: &str, allow_failure: bool) -> CheckStatus {
     match status {
         "success" => CheckStatus::Success,
@@ -536,15 +558,15 @@ fn build_snapshot(
     checks: Vec<Check>,
     rows: &[Value],
     approvals: &Value,
-    truncated: bool,
+    comments_truncated: bool,
+    checks_truncated: bool,
 ) -> PrSnapshot {
     PrSnapshot {
         number: mr["iid"].as_u64().unwrap_or_default(),
         title: mr["title"].as_str().unwrap_or_default().to_string(),
         url: mr["web_url"].as_str().unwrap_or_default().to_string(),
         body: mr["description"].as_str().unwrap_or_default().to_string(),
-        // A missing state must not read as reviewable: the empty string falls through
-        // `parse_state` to the closed arm — stale, never wrong.
+        // A missing state reads as closed, never reviewable.
         state: parse_state(mr["state"].as_str().unwrap_or_default()),
         is_draft: mr["draft"].as_bool().unwrap_or(false),
         head_ref: mr["source_branch"].as_str().unwrap_or_default().to_string(),
@@ -555,7 +577,8 @@ fn build_snapshot(
         sync,
         checks,
         comments: merge_comments(rows, approvals),
-        truncated,
+        comments_truncated,
+        checks_truncated,
     }
 }
 
@@ -576,9 +599,7 @@ fn is_cross_project(mr: &Value) -> bool {
     }
 }
 
-/// Fold GitLab's merge state to the blockers worth surfacing: a conflict is `conflicting`,
-/// unresolved blocking discussions or missing required approvals are `blocked`, and
-/// everything else — including a still-checking status — is `clean`.
+/// The merge blocker: a conflict, blocking discussions or approvals, else clean.
 fn derive_merge(mr: &Value) -> Merge {
     if mr["has_conflicts"].as_bool().unwrap_or(false)
         || mr["detailed_merge_status"].as_str() == Some("conflict")
@@ -589,39 +610,48 @@ fn derive_merge(mr: &Value) -> Merge {
         mr["detailed_merge_status"].as_str(),
         Some("blocked_status" | "discussions_not_resolved" | "not_approved" | "policies_denied")
     );
-    // `detailed_merge_status` arrived in GitLab 15.6; the blocking flag covers the older
-    // self-hosted instances that omit it.
+    // The flag covers instances older than 15.6, which lack `detailed_merge_status`.
     if blocked_status || mr["blocking_discussions_resolved"].as_bool() == Some(false) {
         return Merge::Blocked;
     }
     Merge::Clean
 }
 
-/// The first non-system note carrying a body — the comment's root — or `None` when the
-/// discussion is a system-only or empty thread that renders no comment. The one definition of
-/// "a discussion is a comment", shared by the newest-100 cap and the render.
+/// The discussion's root: its first note that renders, or `None` when none does.
 fn comment_root(discussion: &Value) -> Option<&Value> {
     discussion["notes"].as_array()?.iter().find(|note| is_comment_note(note))
 }
 
-/// A note that renders: human-authored and carrying a body. The one predicate behind the
-/// root pick and the reply count, so the two can never disagree.
+/// Whether a note renders: human-authored, with a body.
 fn is_comment_note(note: &Value) -> bool {
     !note["system"].as_bool().unwrap_or(false)
         && !note["body"].as_str().unwrap_or("").trim().is_empty()
 }
 
-/// Replies beyond the root: the comment notes on the thread, less one.
-fn reply_count(discussion: &Value) -> u32 {
-    let notes = discussion["notes"]
-        .as_array()
-        .map_or(0, |notes| notes.iter().filter(|note| is_comment_note(note)).count());
-    notes.saturating_sub(1) as u32
+/// Replies beyond the root: every later comment note.
+fn replies_from_discussion(discussion: &Value) -> Vec<Reply> {
+    let Some(notes) = discussion["notes"].as_array() else {
+        return Vec::new();
+    };
+    let Some(root_i) = notes.iter().position(is_comment_note) else {
+        return Vec::new();
+    };
+    notes[root_i + 1..]
+        .iter()
+        .filter(|note| is_comment_note(note))
+        .map(|note| {
+            let author = note["author"]["username"].as_str().unwrap_or("").to_string();
+            Reply {
+                author_is_bot: is_gitlab_bot(&author),
+                author,
+                body: note["body"].as_str().unwrap_or("").trim().to_string(),
+                created_at: note["created_at"].as_str().unwrap_or("").to_string(),
+            }
+        })
+        .collect()
 }
 
-/// Merge the discussion threads and approvals into one newest-first comment list:
-/// MR-level notes are `comment` rows, diff-position discussions are `finding` rows, and an
-/// approval is a `review` row.
+/// Discussions and approvals as one newest-first list.
 fn merge_comments(discussions: &[Value], approvals: &Value) -> Vec<Comment> {
     let mut out: Vec<Comment> = Vec::new();
     for discussion in discussions {
@@ -656,7 +686,7 @@ fn merge_comments(discussions: &[Value], approvals: &Value) -> Vec<Comment> {
             created_at: root["created_at"].as_str().unwrap_or("").to_string(),
             is_resolved,
             is_outdated: false,
-            reply_count: reply_count(discussion),
+            replies: replies_from_discussion(discussion),
         });
     }
     for user in approvals["approved_by"].as_array().into_iter().flatten() {
@@ -665,8 +695,7 @@ fn merge_comments(discussions: &[Value], approvals: &Value) -> Vec<Comment> {
             continue;
         }
         let bot = is_gitlab_bot(&author);
-        // The approvals surface carries no timestamp, so approvals sort after the
-        // dated rows in the newest-first list.
+        // Approvals have no timestamp, so they sort after the dated rows.
         out.push(prose_row(
             CommentKind::Review,
             author,
@@ -711,17 +740,14 @@ fn gitlab_end(end: &Value) -> (Option<u64>, bool) {
     }
 }
 
-/// Whether a GitLab username is a service account: the shared name heuristics, or GitLab's
-/// access-token bots (`project_{id}_bot…` / `group_{id}_bot…`). GitLab exposes no bot flag
-/// on a note's author, so the name is the only signal.
+/// Whether a username is a service account, judged by name: GitLab has no bot flag.
 fn is_gitlab_bot(username: &str) -> bool {
     crate::forge::is_named_bot(username)
         || is_access_token_bot(username, "project_")
         || is_access_token_bot(username, "group_")
 }
 
-/// Whether `username` is `{prefix}{digits}_bot…` — the exact shape GitLab mints for
-/// project and group access-token accounts.
+/// Whether `username` is `{prefix}{digits}_bot…`, GitLab's access-token account shape.
 fn is_access_token_bot(username: &str, prefix: &str) -> bool {
     let Some(rest) = username.strip_prefix(prefix) else {
         return false;
@@ -761,12 +787,12 @@ mod tests {
             {"system": false, "body": "The real comment.", "author": {"username": "author"}}
         ]});
         assert_eq!(comment_root(&discussion).unwrap()["body"], "The real comment.");
-        assert_eq!(reply_count(&discussion), 0);
+        assert!(replies_from_discussion(&discussion).is_empty());
     }
 
     #[test]
     fn snapshot_maps_the_merge_request_fields() {
-        let s = build_snapshot(&mr_node(), Sync::InSync, Vec::new(), &[], &json!({}), false);
+        let s = build_snapshot(&mr_node(), Sync::InSync, Vec::new(), &[], &json!({}), false, false);
         assert_eq!(s.number, 42);
         assert_eq!(s.title, "Add search");
         assert_eq!(s.state, PrState::Open);
@@ -775,7 +801,7 @@ mod tests {
         assert!(!s.head_is_fork);
         assert_eq!(s.base_ref, "main");
         assert_eq!(s.merge, Merge::Clean);
-        assert!(!s.truncated);
+        assert!(!s.comments_truncated && !s.checks_truncated);
     }
 
     #[test]
@@ -791,9 +817,7 @@ mod tests {
 
     #[test]
     fn branch_listings_pair_an_opened_page_with_the_finished_history_page() {
-        // The all-state page is created-ordered and capped at 20, so on a reused branch
-        // name it could bury an older still-open MR behind newer finished rows. The
-        // opened page keeps the shared resolver's open-before-history promise whole.
+        // A capped all-state page could bury an older open MR, so an opened page rides along.
         let listings = branch_listings("group%2Frepo", &["feat".to_string()]);
         assert_eq!(listings.len(), 2);
         assert!(listings[0].contains("source_branch=feat") && listings[0].contains("state=opened"));
@@ -803,6 +827,113 @@ mod tests {
             // Newest-created-first is what lets the finished page serve as history.
             assert!(listing.contains("order_by=created_at") && listing.contains("sort=desc"));
         }
+    }
+
+    fn gl(path: &[&str]) -> crate::git::RepoTarget {
+        crate::git::RepoTarget::with_path(crate::git::Forge::GitLab, "gitlab.com", path).unwrap()
+    }
+
+    #[test]
+    fn a_merge_request_attaches_only_when_its_source_is_one_of_the_branchs_heads() {
+        let upstream = gl(&["acme", "widgets"]);
+        let fork = gl(&["contributor", "widgets"]);
+        let head = |repo: &crate::git::RepoTarget, name: &str| crate::git::Head {
+            repo: repo.clone(),
+            name: name.to_string(),
+        };
+        let mr = |branch: &str, source: u64| json!({"source_branch": branch, "source_project_id": source});
+        // Ids as the lookups read them: upstream 7, the fork 9. An unreadable project is None.
+        let ids = [(&upstream, Some(7)), (&fork, Some(9))];
+        let on_main = [head(&upstream, "main")];
+        let fork_fix = [head(&fork, "fix")];
+        let cases: &[(&str, &crate::git::RepoTarget, &[crate::git::Head], Value, bool)] = &[
+            ("stranger fork main on main", &upstream, &on_main, mr("main", 42), false),
+            ("own same-project main", &upstream, &on_main, mr("main", 7), true),
+            ("fork clone, its own fix", &upstream, &fork_fix, mr("fix", 9), true),
+            // A fork clone's branch that only tracks upstream: upstream's own `fix` is a stranger's.
+            ("fork clone, upstream's own fix", &upstream, &fork_fix, mr("fix", 7), false),
+            ("fork's internal MR, fork queried", &fork, &fork_fix, mr("fix", 9), true),
+            ("upstream-sourced MR, fork queried", &fork, &fork_fix, mr("fix", 7), false),
+            ("no source id", &upstream, &on_main, json!({"source_branch": "main"}), false),
+        ];
+        for (label, queried, heads, node, expected) in cases {
+            assert_eq!(mr_admitted(node, queried, &ids, heads), *expected, "{label}");
+        }
+        // An unreadable fork project admits nothing sourced there.
+        let unreadable = [(&upstream, Some(7)), (&fork, None)];
+        assert!(!mr_admitted(&mr("fix", 9), &upstream, &unreadable, &fork_fix));
+    }
+
+    #[test]
+    fn a_renamed_fork_matches_through_either_path_sharing_its_id() {
+        let upstream = gl(&["acme", "widgets"]);
+        let (new, old) = (gl(&["alice", "new"]), gl(&["alice", "old"]));
+        let ids = [(&upstream, Some(7)), (&new, Some(9)), (&old, Some(9))];
+        let heads = [
+            crate::git::Head { repo: new.clone(), name: "work".into() },
+            crate::git::Head { repo: old.clone(), name: "feature".into() },
+        ];
+        let mr = json!({"source_branch": "feature", "source_project_id": 9});
+        assert!(mr_admitted(&mr, &upstream, &ids, &heads));
+    }
+
+    #[test]
+    fn project_ids_fail_only_on_the_target_and_leave_the_listings_aligned() {
+        let (upstream, fork, other) =
+            (gl(&["acme", "w"]), gl(&["contributor", "w"]), gl(&["x", "w"]));
+        let projects = [&upstream, &fork, &other];
+        let listing = json!(["listing"]);
+        let mut wave = vec![
+            Ok(json!({"id": 7})),
+            Err(GlabError::Unavailable("403".into())),
+            Err(GlabError::Unavailable("404".into())),
+            Ok(listing.clone()),
+        ]
+        .into_iter();
+        let ids = read_ids(&projects, &mut wave).unwrap();
+        assert_eq!(ids.iter().map(|(_, id)| *id).collect::<Vec<_>>(), [Some(7), None, None]);
+        assert_eq!(wave.next().unwrap().unwrap(), listing, "the listings start right after");
+        // The target's own failure surfaces verbatim.
+        let mut wave =
+            vec![Err(GlabError::Unavailable("404 Project Not Found".into()))].into_iter();
+        assert!(matches!(read_ids(&projects, &mut wave),
+            Err(GlabError::Unavailable(m)) if m.contains("Not Found")));
+        let mut wave = vec![Ok(json!({}))].into_iter();
+        assert!(read_ids(&projects, &mut wave).is_err(), "a target with no id cannot filter");
+        // A transient failure on another project fails the fetch, never reads as "no MR".
+        let mut wave = vec![Ok(json!({"id": 7})), Err(GlabError::Other("502".into()))].into_iter();
+        assert!(matches!(read_ids(&projects, &mut wave), Err(GlabError::Other(_))));
+    }
+
+    #[test]
+    fn a_pinned_merge_request_falls_back_only_when_gitlab_no_longer_has_it() {
+        let mr = json!({"iid": 45});
+        assert_eq!(pin_outcome(Ok(Some(mr.clone()))).unwrap(), Some(mr));
+        assert_eq!(pin_outcome(Ok(None)).unwrap(), None);
+        assert_eq!(pin_outcome(Err(GlabError::Unavailable("404".into()))).unwrap(), None);
+        assert!(pin_outcome(Err(GlabError::Other("502".into()))).is_err());
+        assert!(pin_outcome(Err(GlabError::NotAuthed)).is_err());
+    }
+
+    #[test]
+    fn head_projects_ride_the_first_wave_once_each() {
+        let upstream = gl(&["acme", "widgets"]);
+        let fork = gl(&["contributor", "widgets"]);
+        let other_host = crate::git::RepoTarget::with_path(
+            crate::git::Forge::GitLab,
+            "gitlab.corp",
+            &["x", "y"],
+        )
+        .unwrap();
+        let heads = [
+            crate::git::Head { repo: fork.clone(), name: "a".into() },
+            crate::git::Head { repo: gl(&["Contributor", "Widgets"]), name: "b".into() },
+            crate::git::Head { repo: upstream.clone(), name: "c".into() },
+            crate::git::Head { repo: other_host, name: "d".into() },
+        ];
+        let got: Vec<String> =
+            id_projects(&upstream, Some(&fork), &heads).iter().map(|p| p.full_path()).collect();
+        assert_eq!(got, ["acme/widgets", "contributor/widgets"]);
     }
 
     #[test]
@@ -817,7 +948,7 @@ mod tests {
             // An unavailable listing proves nothing and never fails the fold.
             Err(GlabError::Unavailable("404".to_string())),
         ];
-        let assoc = collect_assoc(rows, |source| source == Some(7)).unwrap();
+        let assoc = collect_assoc(rows, |node| node["source_project_id"] == 7).unwrap();
         assert_eq!(assoc.open.iter().map(|mr| mr.number).collect::<Vec<_>>(), [1]);
         assert_eq!(assoc.history.iter().map(|mr| mr.number).collect::<Vec<_>>(), [2]);
         // A hard error still fails.
@@ -859,8 +990,7 @@ mod tests {
         assert!(crate::forge::reports_status("glab: 404 not found (http 404)", 404));
         assert!(crate::forge::reports_status("{\"message\":\"404 project not found\"}", 404));
         assert!(crate::forge::reports_status("glab: 401 unauthorized (http 401)", 401));
-        // A transport error echoes the endpoint; a 40-hex OID carries those digits about one
-        // time in a hundred and must not read as absence or as an expired token.
+        // An echoed OID containing `404` or `401` must not read as absence or expiry.
         let transport = "get \"https://gitlab.com/api/v4/projects/1/repository/commits/\
                          de401f404a3b/merge_requests\": i/o timeout";
         assert!(!crate::forge::reports_status(transport, 404));
@@ -920,8 +1050,7 @@ mod tests {
 
     #[test]
     fn three_or_more_pages_drop_page_one_and_keep_the_newest_hundred() {
-        // Page 1 [0,100) is the oldest and must not appear. Tail pages are [100,250); the kept
-        // rows are the newest 100 of the tail.
+        // The kept rows are the newest 100, none from page 1.
         let (rows, truncated) = assemble_discussions(page_rows(0, 100), 3, page_rows(100, 150));
         assert_eq!(rows.len(), 100);
         assert_eq!(rows.first().unwrap(), &json!(150));
@@ -987,7 +1116,8 @@ mod tests {
         assert_eq!(finding.anchor, "src/a.rs:10-12");
         assert_eq!(finding.place.as_ref().unwrap().side, Some(crate::model::Side::New));
         assert!(finding.is_resolved);
-        assert_eq!(finding.reply_count, 1);
+        assert_eq!(finding.replies.len(), 1);
+        assert_eq!(finding.replies[0].body, "Fixed.");
         let old = comments.iter().find(|c| c.body == "On the old column.").unwrap();
         assert_eq!(old.anchor, "src/a.rs:8-9");
         assert_eq!(old.place.as_ref().unwrap().side, Some(crate::model::Side::Old));

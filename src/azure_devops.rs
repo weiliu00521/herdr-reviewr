@@ -1,10 +1,4 @@
-//! Read-only Azure DevOps access: the pull request's identity, state, policies, and threads.
-//!
-//! The Azure DevOps provider behind `src/forge.rs`. It follows
-//! the neutral resolution contract in — the branch's forge names
-//! filter an enumeration by `sourceRefName` — through the `az` CLI with the `azure-devops`
-//! extension, and fills the same normalized [`PrSnapshot`] the other providers do. It never
-//! writes to Azure DevOps.
+//! The read-only Azure DevOps provider behind `src/forge.rs`, through `az` and its `azure-devops` extension.
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -13,7 +7,8 @@ use serde_json::Value;
 
 use crate::forge::{
     AssocPr, Association, Check, CheckStatus, Comment, CommentKind, Merge, PrFetchInput,
-    PrSnapshot, PrState, PrView, Sync, finish_comments, prose_row, push_unique, upsert_latest,
+    PrSnapshot, PrState, PrView, Reply, Sync, finish_comments, prose_row, push_unique,
+    upsert_latest,
 };
 
 /// Read Azure DevOps for one already-derived input. Degradation stays in-band for the PR tab.
@@ -61,8 +56,7 @@ fn died(surface: &str) -> AzError {
     AzError::Other(format!("{surface} read panicked"))
 }
 
-/// Fold an unreadable optional surface into an empty one: it contributes nothing to the
-/// snapshot, never fails the whole fetch.
+/// An unreadable optional surface reads as empty instead of failing the fetch.
 fn optional_surface(result: Result<Value, AzError>) -> Result<Value, AzError> {
     match result {
         Err(AzError::Unavailable(_)) => Ok(Value::Null),
@@ -70,10 +64,7 @@ fn optional_surface(result: Result<Value, AzError>) -> Result<Value, AzError> {
     }
 }
 
-/// The organization URL every `az` call pins with `--organization`, so an inherited
-/// `AZURE_DEVOPS_*` default can never redirect the fetch. A legacy
-/// `{org}.visualstudio.com` host is its own organization URL; every other host scopes by the
-/// organization path segment.
+/// The `--organization` every `az` call pins, so no inherited `AZURE_DEVOPS_*` default redirects it.
 fn organization_url(target: &crate::git::RepoTarget) -> String {
     let host = target.host();
     if host.ends_with(".visualstudio.com") {
@@ -83,8 +74,7 @@ fn organization_url(target: &crate::git::RepoTarget) -> String {
     }
 }
 
-/// Run one `az` command and parse its JSON stdout. `args` carries the whole subcommand; the
-/// runner appends the `--organization` pin and the JSON output mode.
+/// Run one `az` subcommand, pinned to the organization, and parse its JSON.
 fn az_json(
     repo: &Path,
     org_url: &str,
@@ -94,7 +84,7 @@ fn az_json(
     let mut cmd = crate::proc::command("az");
     cmd.current_dir(repo).args(args).args(["--organization", org_url, "--output", "json"]);
     let stdout = crate::forge::run_provider(
-        &mut cmd,
+        cmd,
         cancelled,
         AzError::NoAz,
         classify_failure,
@@ -103,9 +93,7 @@ fn az_json(
     serde_json::from_str(stdout.trim()).map_err(|error| AzError::Other(error.to_string()))
 }
 
-/// Map a failed `az`'s stderr to a degraded state by its wording — like `gh` and `glab`, `az`
-/// has no stable exit codes for these. The extension test leads: a missing extension also
-/// mentions commands and would otherwise read as something else.
+/// A failed `az`'s state by stderr wording; the missing-extension test must lead.
 fn classify_failure(stderr: &str) -> AzError {
     let s = stderr.to_lowercase();
     if s.contains("requires the extension azure-devops")
@@ -118,16 +106,13 @@ fn classify_failure(stderr: &str) -> AzError {
         || s.contains("requires user authentication")
         || s.contains("az login")
         || s.contains("az devops login")
-        // TF400813 is Azure DevOps' unauthorized-identity error, raised for the anonymous
-        // and the wrong-account reader alike.
+        // TF400813: unauthorized, anonymous or wrong account alike.
         || s.contains("tf400813")
     {
         AzError::NotAuthed
     } else if crate::forge::reports_status(&s, 403)
         || crate::forge::reports_status(&s, 404)
-        // TF401180: pull request not found. TF401019: repository not found. TF200016:
-        // project not found. Unknown objects prove nothing; each call site decides whether
-        // its surface is optional.
+        // Pull request, repository, project not found; each call site decides if that is fatal.
         || s.contains("tf401180")
         || s.contains("tf401019")
         || s.contains("tf200016")
@@ -149,15 +134,13 @@ fn fetch_inner(
     let repo_name = target.name();
 
     let head = input.local.head_oid.as_deref();
-    let (mut assoc, project_guid) =
-        associate_by_branch(repo, &org_url, project, repo_name, input, cancelled)?;
+    let (mut assoc, project_guid) = associate_by_branch(repo, &org_url, target, input, cancelled)?;
     let Some(id) = crate::forge::resolve_pick(repo, &assoc, head)
         .map_err(|error| AzError::LocalGit(error.0))?
     else {
         return Ok(PrView::NoPr);
     };
-    // Every pick is enumeration-admitted and arrived as the complete pull request
-    // (`branch_admitted`), so the fetch needs no detail read at all.
+    // An enumerated pick is the complete pull request, so no detail read follows.
     let picked = [&mut assoc.open, &mut assoc.history]
         .into_iter()
         .flat_map(|bucket| bucket.iter_mut())
@@ -165,9 +148,7 @@ fn fetch_inner(
     let picked_tip = picked.as_ref().map(|pr| pr.head_oid.clone()).unwrap_or_default();
     let pr = picked.and_then(|pr| pr.raw.take()).unwrap_or(Value::Null);
 
-    // The three surfaces are independent reads; they run in one concurrent wave so the
-    // fetch's wall clock is one `az` call, not three. Each `az` invocation pays the CLI's
-    // own startup on top of the request, so the wave count is the latency.
+    // One concurrent wave: each `az` pays its own startup, so waves are the latency.
     let (threads, evaluations, statuses) = std::thread::scope(|scope| {
         let threads = scope.spawn(|| {
             az_json(
@@ -191,10 +172,7 @@ fn fetch_inner(
             )
         });
         let evaluations = scope.spawn(|| {
-            // Every association node that can yield a pick carries the project id, so a
-            // pick without one is a malformed payload. A policy surface the reader cannot
-            // address contributes no checks and no merge blocker instead of failing the
-            // view.
+            // No project id means a malformed payload: no checks, no blocker, no failure.
             match &project_guid {
                 Some(guid) => fetch_evaluations(repo, &org_url, project, guid, id, cancelled),
                 None => Ok(Value::Null),
@@ -218,8 +196,7 @@ fn fetch_inner(
                     &format!("project={project}"),
                     &format!("repositoryId={repo_name}"),
                     &format!("commitId={picked_tip}"),
-                    // The surface's one page; `latestOnly` collapses re-runs server-side
-                    // and `one_page_capped` reports the overflow.
+                    // `latestOnly` collapses re-runs server-side.
                     "--query-parameters",
                     "latestOnly=true",
                     "top=100",
@@ -241,15 +218,12 @@ fn fetch_inner(
     if pr["pullRequestId"].as_u64().is_none() {
         return Ok(PrView::NoPr);
     }
-    // Sync compares the fetch's pinned HEAD to the PR's source tip, so a checkout or commit
-    // landing mid-fetch never pairs one branch's PR with another branch's count. The pick
-    // already derived that tip into `picked_tip`.
+    // Against the pinned HEAD, so a mid-fetch checkout never mixes two branches.
     let sync = crate::forge::local_sync(repo, input.local.head_oid.as_deref(), &picked_tip)
         .map_err(|error| AzError::LocalGit(error.0))?;
 
     let (rows, threads_capped) = newest_comment_threads(&threads);
-    // A full checks page can hide older rows past it, exactly as a further thread page
-    // does; either caps the surface.
+    // A full page can hide older rows.
     let checks_capped = one_page_capped(&evaluations) || one_page_capped(&statuses);
     let checks = build_checks(&evaluations, &statuses);
     Ok(PrView::Pr(Box::new(build_snapshot(
@@ -260,12 +234,12 @@ fn fetch_inner(
         checks,
         &rows,
         &evaluations,
-        threads_capped || checks_capped,
+        threads_capped,
+        checks_capped,
     ))))
 }
 
-/// One policy-evaluations read for a pull request, keyed by the project GUID inside the
-/// artifact id. An unreadable policy surface contributes no checks and no merge blocker
+/// The pull request's policy evaluations, addressed by the project GUID.
 fn fetch_evaluations(
     repo: &Path,
     org_url: &str,
@@ -291,8 +265,7 @@ fn fetch_evaluations(
             "--query-parameters",
             &artifact,
             "$top=100",
-            // `az devops invoke` rejects the dotted preview form (`7.1-preview.1`),
-            // so the undotted preview alias addresses the endpoint.
+            // `az devops invoke` rejects the dotted `7.1-preview.1`.
             "--api-version",
             "7.1-preview",
         ],
@@ -300,23 +273,20 @@ fn fetch_evaluations(
     ))
 }
 
-/// Ask Azure DevOps for the branch's pull requests: the newest 100 active and newest 100
-/// completed enumerate in one concurrent wave, and a node joins when its source branch is
-/// one of the names. A fork node has no provable source
-/// repository in the enumeration, so it joins only when the pinned `HEAD` contains its
-/// source tip. Also returns the target's project GUID as the enumeration nodes report it,
-/// so the policy read need not wait for anything else.
+/// The branch's pull requests among the newest 100 active and 100 completed, and the project GUID.
 fn associate_by_branch(
     repo: &Path,
     org_url: &str,
-    project: &str,
-    repo_name: &str,
+    target: &crate::git::RepoTarget,
     input: &PrFetchInput,
     cancelled: &AtomicBool,
 ) -> Result<(Association, Option<String>), AzError> {
-    let names = &input.local.names;
-    let head = input.local.head_oid.as_deref();
+    let (project, repo_name) = (target.project(), target.name());
+    let heads = &input.local.heads;
     let mut assoc = Association::default();
+    if heads.is_empty() {
+        return Ok((assoc, None));
+    }
 
     let enumerate = |status: &'static str| {
         az_json(
@@ -357,51 +327,47 @@ fn associate_by_branch(
     };
     for node in active.as_array().into_iter().flatten() {
         note_guid(node);
-        if let Some(pr) = branch_admitted(repo, node, names, head)? {
+        if let Some(pr) = branch_admitted(node, heads, target) {
             push_unique(&mut assoc.open, pr);
         }
     }
     for node in completed.as_array().into_iter().flatten() {
         note_guid(node);
-        if let Some(pr) = branch_admitted(repo, node, names, head)? {
+        if let Some(pr) = branch_admitted(node, heads, target) {
             push_unique(&mut assoc.history, pr);
         }
     }
     Ok((assoc, project_guid))
 }
 
-/// The enumeration node's pick fields when its source branch is one of the names. A fork
-/// node's source branch lives in an unnamed repository, so it is admitted only when the
-/// pinned `HEAD` contains its source tip.
+/// The node as a pick when its source repository and branch are one of the branch's heads.
 fn branch_admitted(
-    repo: &Path,
     node: &Value,
-    names: &[String],
-    head: Option<&str>,
-) -> Result<Option<AssocPr>, AzError> {
-    let Some(mut pr) = assoc_pr(node) else { return Ok(None) };
-    if !names.contains(&pr.head_ref) {
-        return Ok(None);
+    heads: &[crate::git::Head],
+    target: &crate::git::RepoTarget,
+) -> Option<AssocPr> {
+    let mut pr = assoc_pr(node)?;
+    let fork = &node["forkSource"]["repository"];
+    // A fork shares the target's organization and host; the node names its project and name.
+    let fork_repo = match (fork["project"]["name"].as_str(), fork["name"].as_str()) {
+        (Some(project), Some(name)) => crate::git::RepoTarget::with_path(
+            crate::git::Forge::AzureDevOps,
+            target.host(),
+            &[target.owner(), project, name],
+        ),
+        _ => None,
+    };
+    let head_repo = if node["forkSource"].is_null() {
+        crate::forge::HeadRepo::Queried
+    } else {
+        crate::forge::HeadRepo::Other(fork_repo.iter().collect())
+    };
+    if !crate::forge::admits(heads, target, &pr.head_ref, &head_repo) {
+        return None;
     }
-    // This containment check answers a different question than the shared history
-    // guard: whether a fork node — open ones included — is this clone's at all, since
-    // the enumeration cannot name the fork repository.
-    if !node["forkSource"].is_null() {
-        let contained = match head {
-            Some(head) if !pr.head_oid.is_empty() => {
-                crate::git::contains_commit(repo, head, &pr.head_oid)
-                    .map_err(|error| AzError::LocalGit(error.0))?
-            }
-            _ => false,
-        };
-        if !contained {
-            return Ok(None);
-        }
-    }
-    // An enumeration node is the complete pull request, so the pick it becomes needs no
-    // detail read; the payload travels with the admission that proved it.
+    // The node is the complete pull request, so it travels with the pick.
     pr.raw = Some(node.clone());
-    Ok(Some(pr))
+    Some(pr)
 }
 
 /// The project GUID one enumeration node reports on its repository's project.
@@ -434,9 +400,7 @@ fn bare_ref(name: &str) -> String {
     name.strip_prefix("refs/heads/").unwrap_or(name).to_string()
 }
 
-/// The pull request's head branch name. A fork pull request reports the virtual
-/// `refs/pull/{id}/source` as its `sourceRefName` and keeps the real branch on
-/// `forkSource.name`.
+/// The head branch name; a fork keeps it on `forkSource.name`, not `sourceRefName`.
 fn head_ref_of(node: &Value) -> String {
     let name = node["forkSource"]["name"]
         .as_str()
@@ -456,7 +420,8 @@ fn build_snapshot(
     checks: Vec<Check>,
     rows: &[&Value],
     evaluations: &Value,
-    truncated: bool,
+    comments_truncated: bool,
+    checks_truncated: bool,
 ) -> PrSnapshot {
     let id = pr["pullRequestId"].as_u64().unwrap_or_default();
     PrSnapshot {
@@ -468,8 +433,7 @@ fn build_snapshot(
             crate::forge::urlencode(target.name())
         ),
         body: pr["description"].as_str().unwrap_or_default().to_string(),
-        // A missing status must not read as reviewable: the empty string falls through
-        // `parse_state` to the closed arm — stale, never wrong.
+        // A missing status reads as closed, never reviewable.
         state: parse_state(pr["status"].as_str().unwrap_or_default()),
         is_draft: pr["isDraft"].as_bool().unwrap_or(false),
         head_ref: head_ref_of(pr),
@@ -480,12 +444,12 @@ fn build_snapshot(
         sync,
         checks,
         comments: merge_comments(rows, pr),
-        truncated,
+        comments_truncated,
+        checks_truncated,
     }
 }
 
-/// Only `active` and `completed` are ever picked; every other status, a missing one
-/// included, is non-reviewable and reads as closed.
+/// Any status but `active` and `completed`, a missing one included, reads as closed.
 fn parse_state(status: &str) -> PrState {
     match status {
         "active" => PrState::Open,
@@ -494,9 +458,7 @@ fn parse_state(status: &str) -> PrState {
     }
 }
 
-/// Fold Azure DevOps' merge state to the blockers worth surfacing: a conflict is
-/// `conflicting`, a rejected required policy is `blocked`, and everything else — including a
-/// still-queued merge check — is `clean`.
+/// The merge blocker: a conflict, a rejected required policy, else clean.
 fn derive_merge(pr: &Value, evaluations: &Value) -> Merge {
     if pr["mergeStatus"].as_str() == Some("conflicts") {
         return Merge::Conflicting;
@@ -513,9 +475,7 @@ fn derive_merge(pr: &Value, evaluations: &Value) -> Merge {
     Merge::Clean
 }
 
-/// The checks list: policy evaluations and commit statuses normalized into one
-/// A policy allowed to fail — one that is not blocking —
-/// contributes a skipped check, never a failing one.
+/// Policy evaluations and commit statuses as one checks list.
 fn build_checks(evaluations: &Value, statuses: &Value) -> Vec<Check> {
     let mut checks: Vec<Check> = Vec::new();
     for row in evaluations["value"].as_array().into_iter().flatten() {
@@ -540,8 +500,7 @@ fn build_checks(evaluations: &Value, statuses: &Value) -> Vec<Check> {
     checks
 }
 
-/// Normalise one policy evaluation status to a [`CheckStatus`]. A non-blocking policy's
-/// failure leaves the pull request completable, so it is a warning, never a failing check
+/// A policy evaluation's status; a non-blocking policy never fails.
 fn policy_status(status: &str, blocking: bool) -> CheckStatus {
     match status {
         "approved" => CheckStatus::Success,
@@ -570,17 +529,13 @@ fn commit_status(state: &str) -> CheckStatus {
     }
 }
 
-/// Whether a one-page read hit its 100-row bound: a continuation token, or a full page.
-/// `az devops invoke` never follows continuations, so a full page can hide older rows.
+/// Whether a one-page read may hide rows: a continuation token, or a full page.
 fn one_page_capped(response: &Value) -> bool {
     !response["continuation_token"].is_null()
         || response["value"].as_array().is_some_and(|rows| rows.len() >= crate::forge::SURFACE_CAP)
 }
 
-/// The newest 100 comment threads from a threads response, oldest-first, and whether any were
-/// dropped. Azure DevOps returns every thread in one page, published order, so the cap is
-/// client-side (each surface reads its newest 100 rows). System-only
-/// and empty threads drop first, so status churn never spends the surface's slots.
+/// The newest 100 comment threads, oldest first, and whether any were dropped.
 fn newest_comment_threads(threads: &Value) -> (Vec<&Value>, bool) {
     let rows: Vec<&Value> = threads["value"]
         .as_array()
@@ -592,27 +547,39 @@ fn newest_comment_threads(threads: &Value) -> (Vec<&Value>, bool) {
     (crate::forge::newest_capped(rows), truncated)
 }
 
-/// The first human-authored comment carrying content — the thread's root — or `None` when the
-/// thread is system-only, deleted, or empty and renders no comment. The one definition of
-/// "a thread is a comment", shared by the newest-100 cap and the render.
+/// The thread's root: its first comment that renders, or `None` when none does.
 fn comment_root(thread: &Value) -> Option<&Value> {
     thread["comments"].as_array()?.iter().find(|comment| is_comment(comment))
 }
 
-/// A comment that renders: human-authored, not deleted, and carrying content. The one
-/// predicate behind the root pick and the reply count, so the two can never disagree.
+/// Whether a comment renders: human-authored, not deleted, with content.
 fn is_comment(comment: &Value) -> bool {
     comment["commentType"].as_str() != Some("system")
         && !comment["isDeleted"].as_bool().unwrap_or(false)
         && !comment["content"].as_str().unwrap_or("").trim().is_empty()
 }
 
-/// Replies beyond the root: the rendering comments on the thread, less one.
-fn reply_count(thread: &Value) -> u32 {
-    let comments = thread["comments"]
-        .as_array()
-        .map_or(0, |comments| comments.iter().filter(|comment| is_comment(comment)).count());
-    comments.saturating_sub(1) as u32
+/// Replies beyond the root: every later rendering comment.
+fn replies_from_thread(thread: &Value) -> Vec<Reply> {
+    let Some(comments) = thread["comments"].as_array() else {
+        return Vec::new();
+    };
+    let Some(root_i) = comments.iter().position(is_comment) else {
+        return Vec::new();
+    };
+    comments[root_i + 1..]
+        .iter()
+        .filter(|comment| is_comment(comment))
+        .map(|comment| {
+            let author = comment["author"]["displayName"].as_str().unwrap_or("").to_string();
+            Reply {
+                author_is_bot: is_azure_bot(&comment["author"]),
+                author,
+                body: comment["content"].as_str().unwrap_or("").trim().to_string(),
+                created_at: comment["publishedDate"].as_str().unwrap_or("").to_string(),
+            }
+        })
+        .collect()
 }
 
 fn thread_line_range(context: &Value) -> (Option<u64>, Option<u64>) {
@@ -626,10 +593,7 @@ fn thread_line_range(context: &Value) -> (Option<u64>, Option<u64>) {
     (left_s.or(left_e), left_e.or(left_s))
 }
 
-/// Merge the threads and reviewer votes into one newest-first comment list: PR-level threads
-/// are `comment` rows, file-position threads are `finding` rows with the thread's resolved
-/// status, and a reviewer vote is a `review` row. A thread
-/// carries no code context, so a finding has no snippet.
+/// Threads and reviewer votes as one newest-first list; findings carry no snippet.
 fn merge_comments(threads: &[&Value], pr: &Value) -> Vec<Comment> {
     let mut out: Vec<Comment> = Vec::new();
     for thread in threads {
@@ -670,7 +634,7 @@ fn merge_comments(threads: &[&Value], pr: &Value) -> Vec<Comment> {
             created_at: root["publishedDate"].as_str().unwrap_or("").to_string(),
             is_resolved,
             is_outdated: false,
-            reply_count: reply_count(thread),
+            replies: replies_from_thread(thread),
         });
     }
     for reviewer in pr["reviewers"].as_array().into_iter().flatten() {
@@ -684,8 +648,7 @@ fn merge_comments(threads: &[&Value], pr: &Value) -> Vec<Comment> {
             continue;
         }
         let bot = is_azure_bot(reviewer);
-        // The vote carries no timestamp, so votes sort after the dated rows in the
-        // newest-first list.
+        // Votes have no timestamp, so they sort after the dated rows.
         out.push(prose_row(CommentKind::Review, author, bot, body.to_string(), String::new()));
     }
     finish_comments(&mut out);
@@ -703,9 +666,7 @@ fn vote_body(vote: i64) -> Option<&'static str> {
     }
 }
 
-/// Whether an Azure DevOps identity is a service account: the shared name heuristics, the
-/// platform's own service identity, or a build-service account. Azure DevOps carries no bot
-/// flag on an identity, so the name and unique name are the only signals.
+/// Whether an identity is a service account, judged by name: Azure DevOps has no bot flag.
 fn is_azure_bot(identity: &Value) -> bool {
     let display = identity["displayName"].as_str().unwrap_or("");
     let unique = identity["uniqueName"].as_str().unwrap_or("").to_ascii_lowercase();
@@ -729,15 +690,14 @@ mod tests {
              "author": {"displayName": "Author"}}
         ]});
         assert_eq!(comment_root(&thread).unwrap()["content"], "The real comment.");
-        assert_eq!(reply_count(&thread), 0);
+        assert!(replies_from_thread(&thread).is_empty());
     }
 
     #[test]
     fn state_maps_active_and_completed_with_a_closed_fallback() {
         assert_eq!(parse_state("active"), PrState::Open);
         assert_eq!(parse_state("completed"), PrState::Merged);
-        // Only active and completed are ever picked, so a missing status is the one
-        // reachable fallback, and it must not read as reviewable.
+        // A missing status must not read as reviewable.
         assert_eq!(parse_state(""), PrState::Closed);
     }
 
@@ -808,8 +768,7 @@ mod tests {
         assert_eq!(pr.head_ref, "invBootstrap");
         assert_eq!(pr.closed_at, "2026-02-18T04:35:05Z");
         assert_eq!(pr.created_at, "2026-02-18T04:35:01Z");
-        // A fork pull request reports the virtual source ref; the branch lives on forkSource.
-        // An open pull request has no merge date.
+        // A fork's real branch lives on forkSource.
         let node = json!({
             "pullRequestId": 7,
             "status": "active",
@@ -862,7 +821,8 @@ mod tests {
         assert!(finding.snippet.is_none(), "a thread carries no code context");
         let comment = comments.iter().find(|c| c.kind == CommentKind::Comment).unwrap();
         assert_eq!(comment.author, "Mark Wilkie");
-        assert_eq!(comment.reply_count, 1);
+        assert_eq!(comment.replies.len(), 1);
+        assert_eq!(comment.replies[0].body, "Agreed.");
         let votes: Vec<&Comment> =
             comments.iter().filter(|c| c.kind == CommentKind::Review).collect();
         assert_eq!(votes.len(), 2, "a zero vote and a container render nothing");
@@ -871,30 +831,77 @@ mod tests {
     }
 
     #[test]
-    fn an_enumeration_node_admits_by_source_branch_name() {
-        let node = json!({
-            "pullRequestId": 5,
-            "status": "completed",
-            "sourceRefName": "refs/heads/feature",
-            "lastMergeSourceCommit": {"commitId": "3aae318f"},
-            "lastMergeCommit": {"commitId": "af56d96f"},
-        });
-        let names = vec!["feature".to_string()];
-        let admitted = branch_admitted(Path::new("."), &node, &names, None).unwrap();
-        assert_eq!(admitted.unwrap().number, 5);
-        // A different branch name proves nothing.
-        let other = vec!["other".to_string()];
-        assert!(branch_admitted(Path::new("."), &node, &other, None).unwrap().is_none());
-        // A fork node has no provable source repository, so with no pinned HEAD to
-        // contain its tip it never admits.
-        let fork = json!({
-            "pullRequestId": 7,
-            "status": "active",
-            "sourceRefName": "refs/pull/7/source",
-            "lastMergeSourceCommit": {"commitId": "3aae318f"},
-            "forkSource": {"name": "refs/heads/feature", "repository": {"id": "b0bf"}},
-        });
-        assert!(branch_admitted(Path::new("."), &fork, &names, None).unwrap().is_none());
+    fn an_enumeration_node_admits_only_when_its_source_is_one_of_the_branchs_heads() {
+        let ado = |project: &str, name: &str| {
+            crate::git::RepoTarget::with_path(
+                crate::git::Forge::AzureDevOps,
+                "dev.azure.com",
+                &["org", project, name],
+            )
+            .unwrap()
+        };
+        let target = ado("Proj", "app");
+        let fork = ado("Proj", "app-fork");
+        let head = |repo: &crate::git::RepoTarget, name: &str| crate::git::Head {
+            repo: repo.clone(),
+            name: name.to_string(),
+        };
+        let own = |branch: &str| {
+            json!({"pullRequestId": 5, "status": "completed",
+                "sourceRefName": format!("refs/heads/{branch}"),
+                "lastMergeSourceCommit": {"commitId": "3aae318f"}})
+        };
+        let forked = |branch: &str, project: &str, name: &str| {
+            json!({"pullRequestId": 7, "status": "completed",
+                "sourceRefName": "refs/pull/7/source",
+                "lastMergeSourceCommit": {"commitId": "3aae318f"},
+                "forkSource": {"name": format!("refs/heads/{branch}"),
+                    "repository": {"id": "b0bf", "name": name, "project": {"name": project}}}})
+        };
+        let on_main = [head(&target, "main")];
+        let checkout = [head(&fork, "fix")];
+        let cases: &[(&str, &[crate::git::Head], Value, bool)] = &[
+            ("own same-repo main", &on_main, own("main"), true),
+            ("another branch", &on_main, own("other"), false),
+            // The hole Azure had: a completed fork PR from a fork's `main` on upstream `main`.
+            ("stranger fork main on main", &on_main, forked("main", "Proj", "stranger"), false),
+            ("checked-out fork PR", &checkout, forked("fix", "proj", "APP-FORK"), true),
+            ("same name, another fork", &checkout, forked("fix", "Proj", "stranger"), false),
+            // A fork clone's head: the target's own same-named branch is a stranger's.
+            ("target's own fix, fork head", &checkout, own("fix"), false),
+            (
+                "fork missing its identity",
+                &checkout,
+                json!({"pullRequestId": 7, "forkSource": {"name": "refs/heads/fix",
+                    "repository": {"id": "b0bf"}}}),
+                false,
+            ),
+        ];
+        for (label, heads, node, expected) in cases {
+            assert_eq!(branch_admitted(node, heads, &target).is_some(), *expected, "{label}");
+        }
+        // The fork lives in the target's organization; a same-named fork elsewhere is another.
+        let elsewhere = crate::git::RepoTarget::with_path(
+            crate::git::Forge::AzureDevOps,
+            "dev.azure.com",
+            &["org2", "Proj", "app-fork"],
+        )
+        .unwrap();
+        let heads = [head(&elsewhere, "fix")];
+        assert!(branch_admitted(&forked("fix", "Proj", "app-fork"), &heads, &target).is_none());
+        // A same-path fork on a server host is another namespace; the legacy cloud host is not.
+        let host = |host: &str| {
+            crate::git::RepoTarget::with_path(
+                crate::git::Forge::AzureDevOps,
+                host,
+                &["org", "Proj", "app-fork"],
+            )
+            .unwrap()
+        };
+        let server = [head(&host("ado.corp.test"), "fix")];
+        assert!(branch_admitted(&forked("fix", "Proj", "app-fork"), &server, &target).is_none());
+        let legacy = [head(&host("org.visualstudio.com"), "fix")];
+        assert!(branch_admitted(&forked("fix", "Proj", "app-fork"), &legacy, &target).is_some());
     }
 
     #[test]

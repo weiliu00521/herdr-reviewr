@@ -1,14 +1,15 @@
-//! Render tests: drive `ui::render` through ratatui's `TestBackend` and assert on
-//! the painted buffer, so the layout and component wiring are checked for real.
+//! Render tests: `ui::render` into a `TestBackend`, asserting on the painted buffer.
 
 mod common;
 
-use common::{Repo, app_on, enter_tab};
+use common::{Repo, app_on, app_on_rendered, enter_tab};
 use herdr_reviewr::app::{App, BaseChoice, BasePicker, BaseProbe, Focus, Mode, Tab};
 use herdr_reviewr::config::NavigatorPosition;
+use herdr_reviewr::diff::{Bar, MarkerKind};
 use herdr_reviewr::herdr::AgentChoice;
 use herdr_reviewr::keymap::Keymap;
 use herdr_reviewr::model::Scope;
+use herdr_reviewr::roles::{Fill, Ink};
 use herdr_reviewr::ui::{self, HeaderHit};
 use herdr_reviewr::{handle_key, handle_mouse};
 use ratatui::Terminal;
@@ -51,13 +52,12 @@ fn render_size(app: &App, width: u16, height: u16) -> Buffer {
     terminal.backend().buffer().clone()
 }
 
-/// Catppuccin surface2 — the shared selection/cursor fill.
-const SELECTION_BG: ratatui::style::Color = ratatui::style::Color::Rgb(0x58, 0x5b, 0x70);
-/// Catppuccin orange — the comment-editor caret block.
-const PEACH: ratatui::style::Color = ratatui::style::Color::Rgb(0xfa, 0xb3, 0x87);
+/// Catppuccin surface2 — the focused cursor row's fill, in the diff and in every list.
+const CURSOR_BG: ratatui::style::Color = ratatui::style::Color::Rgb(0x58, 0x5b, 0x70);
+/// Catppuccin's accent (herdr's blue): the caret block and the footer's keys.
+const ACCENT: ratatui::style::Color = ratatui::style::Color::Rgb(0x89, 0xb4, 0xfa);
 
-/// The right `100-pct`% of every frame row, for pane-scoped assertions — one home for
-/// the column math, so the two panes' cut points can't drift apart silently.
+/// The right `100-pct`% of every frame row, for pane-scoped assertions.
 fn right_column(out: &str, pct: usize) -> String {
     out.lines()
         .map(|l| l.chars().skip(l.chars().count() * pct / 100).collect::<String>())
@@ -113,12 +113,32 @@ fn the_caret_block_sits_on_the_character_at_the_caret() {
     let mut found = false;
     for y in 0..40 {
         for x in 0..140 {
-            if buf.cell((x, y)).is_some_and(|c| c.bg == PEACH && c.symbol() == "b") {
+            if buf.cell((x, y)).is_some_and(|c| c.bg == ACCENT && c.symbol() == "b") {
                 found = true;
             }
         }
     }
     assert!(found, "the caret block highlights the character at the caret");
+}
+
+/// The character under the caret reads on its block in every theme: the light themes' accents
+/// are mid-tones, where the background color fell to 3.1:1.
+#[test]
+fn the_character_under_the_caret_reads_in_every_theme() {
+    for theme in herdr_reviewr::theme::NAMES {
+        let mut app = edited_app();
+        app.set_cli_theme(Some(theme.to_string()));
+        composing(&mut app);
+        app.input_push('a');
+        app.input_push('q');
+        app.caret_left();
+        let buf = render_buffer(&app);
+        let caret = buf.content.iter().find(|c| c.bg == app.palette().fill(Fill::Caret));
+        let caret = caret.unwrap_or_else(|| panic!("{theme}: the caret paints"));
+        assert_eq!(caret.symbol(), "q", "{theme}");
+        let ratio = herdr_reviewr::roles::contrast(caret.fg, caret.bg);
+        assert!(ratio >= 4.5, "{theme}: the caret's character {ratio:.2} < 4.5");
+    }
 }
 
 #[test]
@@ -151,8 +171,10 @@ fn the_base_picker_anchors_the_terminal_cursor_at_its_caret() {
     app.base_picker = Some(BasePicker {
         rows: vec![BaseChoice::Branch {
             name: "main".to_string(),
-            starred: false,
+            pr_base: false,
             is_default: true,
+            current: false,
+            tip_secs: 1,
         }],
         cursor: 0,
         query: String::new(),
@@ -198,8 +220,7 @@ fn a_height_capped_composer_scrolls_to_keep_the_caret_visible() {
         .flat_map(|y| (0..buffer.area.width).map(move |x| (x, y)))
         .find(|&(x, y)| buffer.cell((x, y)).unwrap().symbol() == "z")
         .expect("the box scrolled the last typed character into view");
-    // The cursor sits where the next character lands: right after `z`, or on the first
-    // text column of the fresh row below when `z` exactly filled its row.
+    // The cursor sits where the next character lands, after `z` or on the next row.
     let inline = (cursor.x, cursor.y) == (zx + 1, zy);
     let row_start =
         (0..buffer.area.width).find(|&x| buffer.cell((x, zy)).unwrap().symbol() == "x").unwrap();
@@ -278,8 +299,7 @@ fn the_fold_hint_names_the_expand_binding() {
     assert!(out.contains("→ expand"), "the fold hint names the `→` key");
     assert!(!out.contains("⏎ expand"), "no stale enter hint remains");
 
-    // A rebound `expand` renames the fold row's inline label and the footer hint alike
-    // (a hint shows the action's first bound key).
+    // A rebound `expand` renames the fold label and the footer hint alike.
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("config.toml"), "[keybindings]\nexpand = [\"x\"]\n").unwrap();
     app.set_plugin_config(herdr_reviewr::config::plugin_config_in(dir.path()).unwrap());
@@ -293,8 +313,7 @@ fn edited_app() -> App {
     r.write("hello.rs", "alpha\nbeta\n");
     r.commit_all("init");
     r.write("hello.rs", "alpha\nBETA\n");
-    // The repo is only needed through reload(); rendering reads cached state, so
-    // `r` can drop here and clean up its tempdir.
+    // Rendering reads cached state, so the repo can drop here.
     app_on(&r)
 }
 
@@ -310,8 +329,7 @@ fn the_file_list_renders_as_a_directory_tree() {
     r.write("Cargo.toml", "[package]\nname='z'\n");
     let app = app_on(&r);
 
-    // Scan only the default-right navigator so the diff header — which does show
-    // the open file's full path — doesn't confuse the assertions.
+    // Only the navigator: the diff header shows the full path too.
     let files_pane = right_column(&render(&app), 70);
     assert!(files_pane.contains("src/"), "the directory groups its files: {files_pane:?}");
     assert!(files_pane.contains("app.rs") && files_pane.contains("ui.rs"), "files by basename");
@@ -321,8 +339,7 @@ fn the_file_list_renders_as_a_directory_tree() {
 
 #[test]
 fn an_expanded_directory_nests_its_children() {
-    // All files paints unchanged rows without a marker. Those two columns must still
-    // hold the chevron's width, or child names line up with the parent.
+    // An unmarked row still holds the chevron's width.
     let r = Repo::init();
     r.write("src/app.rs", "x\n");
     r.write("src/ui.rs", "y\n");
@@ -350,15 +367,20 @@ fn an_expanded_directory_nests_its_children() {
 
 /// First painted column of `token` in `buf` at or after `x0`. Panics if it never appears.
 fn token_x(buf: &Buffer, token: &str, x0: u16) -> u16 {
+    token_at(buf, token, x0).0
+}
+
+/// Where `token` first paints at or right of column `x0`, scanning rows top down.
+fn token_at(buf: &Buffer, token: &str, x0: u16) -> (u16, u16) {
     let chars: Vec<char> = token.chars().collect();
     let n = chars.len() as u16;
     for y in 0..buf.area.height {
-        for x in x0..buf.area.width.saturating_sub(n) {
+        for x in x0..=buf.area.width.saturating_sub(n) {
             let hit = (0..n).all(|i| {
                 buf.cell((x + i, y)).is_some_and(|c| c.symbol() == chars[i as usize].to_string())
             });
             if hit {
-                return x;
+                return (x, y);
             }
         }
     }
@@ -433,8 +455,7 @@ fn a_long_line_wraps_across_display_rows() {
 
 #[test]
 fn wrapping_breaks_at_word_boundaries() {
-    // Words sized so the line must wrap, but no word is wider than the pane: every break
-    // should land on a space, so no word is split across two display rows.
+    // Every break lands on a space, so no word splits.
     let words = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima \
                  mike november oscar papa quebec romeo sierra tango";
     let r = Repo::init();
@@ -456,8 +477,7 @@ fn wrapping_breaks_at_word_boundaries() {
 
 #[test]
 fn wide_glyphs_wrap_by_column_width_not_char_count() {
-    // 50 wide CJK glyphs span 100 columns; 50 ASCII chars span 50. Width-aware wrapping
-    // must give the CJK line more display rows — a char-counting wrap would tie them.
+    // 50 CJK glyphs span 100 columns, so they wrap to more rows than 50 ASCII.
     let cjk: String = std::iter::repeat_n('あ', 50).collect();
     let ascii: String = std::iter::repeat_n('a', 50).collect();
     let r = Repo::init();
@@ -500,8 +520,7 @@ fn a_changed_word_gets_the_emphasis_background() {
     app.focus = Focus::Files; // no diff cursor, so the emphasis bg shows
     let buf = render_buffer(&app);
 
-    // Somewhere in the diff pane a cell carries the brighter insertion-emphasis bg,
-    // and it sits under a changed character (a `b` from `bar`), not the shared prefix.
+    // The emphasis fill sits under a changed character, not the shared prefix.
     let mut found = false;
     for y in 0..40 {
         for x in 0..95 {
@@ -516,14 +535,40 @@ fn a_changed_word_gets_the_emphasis_background() {
     assert!(found, "a changed word carries the emphasis background");
 }
 
+#[test]
+fn a_line_that_gained_only_a_cr_paints_its_marker_emphasized() {
+    const EMPH_INS_BG: ratatui::style::Color = ratatui::style::Color::Rgb(0x30, 0x55, 0x3f);
+    // `-text`: git keeps the CR, so `git diff` reports the line changed.
+    let r = Repo::init();
+    r.write(".gitattributes", "* -text\n");
+    r.write("e.txt", "alpha\nbeta\n");
+    r.commit_all("init");
+    r.write("e.txt", "alpha\r\nbeta\n");
+    let mut app = app_on(&r);
+    app.focus = Focus::Files; // no diff cursor, so the emphasis bg shows
+    let buf = render_buffer(&app);
+    let out = dump(&buf);
+
+    // The insertion ends in the marker, and no raw CR reaches the terminal.
+    let rows: Vec<&str> = out.lines().filter(|l| l.contains("alpha")).collect();
+    assert!(rows.iter().any(|l| l.contains("alpha^M")), "{out}");
+    assert!(rows.iter().any(|l| l.contains("alpha ") && !l.contains("alpha^M")), "{out}");
+    assert!(!out.contains('\r'));
+    let (x, y) = (0..140u16)
+        .flat_map(|x| (0..40u16).map(move |y| (x, y)))
+        .find(|&(x, y)| buf.cell((x, y)).is_some_and(|c| c.symbol() == "^"))
+        .expect("the marker is painted");
+    assert_eq!(buf.cell((x, y)).unwrap().bg, EMPH_INS_BG);
+    assert_eq!(buf.cell((x + 1, y)).unwrap().symbol(), "M");
+    assert_eq!(buf.cell((x + 1, y)).unwrap().bg, EMPH_INS_BG);
+}
+
 /// Catppuccin surface1 — the cursor fill of the pane that does not hold focus.
 const UNFOCUSED_CURSOR_BG: ratatui::style::Color = ratatui::style::Color::Rgb(0x45, 0x47, 0x5a);
 
 #[test]
 fn the_diff_cursor_row_is_marked_from_either_pane() {
-    // The diff pane's cursor row fills like the file list's: brightest when the pane holds
-    // focus, a step softer when it does not. A hunk step driven from the file list moves this
-    // cursor, so it has to be visible from there.
+    // The diff cursor row fills like the file list's, softer when unfocused.
     let mut app = edited_app();
     app.focus = Focus::Diff;
     app.next_hunk();
@@ -534,7 +579,7 @@ fn the_diff_cursor_row_is_marked_from_either_pane() {
         (1..40u16).filter(|&x| buf.cell((x, y)).is_some_and(|c| c.bg == bg)).count()
     };
 
-    assert!(fill(&app, SELECTION_BG) > 10, "the focused diff fills its cursor row with surface2");
+    assert!(fill(&app, CURSOR_BG) > 10, "the focused diff fills its cursor row with surface2");
 
     app.focus = Focus::Files;
     assert!(
@@ -544,13 +589,13 @@ fn the_diff_cursor_row_is_marked_from_either_pane() {
 }
 
 #[test]
-fn the_selected_file_row_fills_with_the_shared_selection_color() {
+fn the_selected_file_row_fills_with_the_shared_cursor_color() {
     let app = edited_app(); // one file, file_cursor = 0, Files focused
     let buf = render_buffer(&app);
     // Files pane: right 32% of 140 cols; its border is at y=1, first content row at y=2.
     let files_x0 = 140 - 140 * 32 / 100 + 1;
     let selected =
-        (files_x0..139).filter(|&x| buf.cell((x, 2)).is_some_and(|c| c.bg == SELECTION_BG)).count();
+        (files_x0..139).filter(|&x| buf.cell((x, 2)).is_some_and(|c| c.bg == CURSOR_BG)).count();
     assert!(selected > 10, "the selected file row fills wide with surface2: {selected} cells");
 }
 
@@ -562,9 +607,7 @@ fn a_hidden_navigator_gives_the_read_pane_the_whole_body() {
     let cursor_y = 2 + app.diff_cursor as u16;
     let fill = |app: &App| {
         let buf = render_buffer(app);
-        (1..139u16)
-            .filter(|&x| buf.cell((x, cursor_y)).is_some_and(|c| c.bg == SELECTION_BG))
-            .count()
+        (1..139u16).filter(|&x| buf.cell((x, cursor_y)).is_some_and(|c| c.bg == CURSOR_BG)).count()
     };
     let visible_fill = fill(&app);
     let out = render(&app);
@@ -610,9 +653,7 @@ fn the_header_totals_the_scope_and_hides_them_at_zero() {
     r.write("untracked.rs", "one\ntwo\n");
     let app = app_on(&r);
 
-    // 64 columns is the exact fit (the tab strip ends in the two-column reserved
-    // indicator cell). The totals' `−` is multi-byte, so this breaks if the header
-    // measures bytes instead of display width.
+    // An exact fit at 64 columns, which breaks if the multi-byte `−` counts as bytes.
     let header = render_at(&app, 64).lines().next().unwrap().to_string();
     assert!(header.contains("2 changed  +3 −1"), "count, then the totals:\n{header}");
 
@@ -685,8 +726,7 @@ fn the_footer_trims_trailing_actions_to_fit_keeping_the_primary_and_the_more_hin
     assert!(narrow.contains("c comment"), "the primary action is never dropped:\n{narrow}");
     assert!(narrow.trim_end().ends_with('?'), "the `?` never drops:\n{narrow}");
     assert!(!narrow.contains("v select"), "the trailing action is trimmed off row 1:\n{narrow}");
-    // Too narrow for the primary and the `?` together: the primary sheds its label to its key, and
-    // the `?` still survives at the right.
+    // Too narrow: the primary sheds its label and the `?` survives.
     let tiny = footer_line(&render_at(&app, 11));
     assert!(tiny.contains(" c "), "the primary keeps its key:\n{tiny}");
     assert!(!tiny.contains("comment"), "the primary sheds its label:\n{tiny}");
@@ -702,8 +742,7 @@ fn a_narrow_row_keeps_send_and_the_more_hint_by_shedding_the_primary_label() {
         app.input_push(ch);
     }
     app.submit_comment(); // a written comment adds `s send 1` to row 1
-    // A pane too narrow for the full primary alongside `send` and `?` keeps all three by shedding
-    // the primary's label — `send` and the `?` must never clip off the right edge.
+    // The primary sheds its label so `send` and `?` never clip.
     let narrow = footer_line(&render_at(&app, 16));
     assert!(narrow.contains("s send 1"), "send never drops:\n{narrow}");
     assert!(narrow.trim_end().ends_with('?'), "the `?` never drops:\n{narrow}");
@@ -718,10 +757,7 @@ fn a_status_too_long_to_paint_never_costs_the_row_the_actions_that_fit() {
     app.input_push('n');
     app.submit_comment(); // a written comment adds `s send 1` to row 1
 
-    // A herdr failure is the longest line the status ever carries. Where the row has no room to
-    // paint any of it, the status must cost nothing: the row falls back to exactly what it shows
-    // with no status at all. Reserving room for a message that then drops would spend the width
-    // twice and paint neither.
+    // A status with no room to paint costs the row nothing.
     for w in 14..=140u16 {
         app.status = "z".repeat(60);
         let with = footer_line(&render_at(&app, w));
@@ -741,12 +777,10 @@ fn the_footer_shows_the_sends_outcome_at_a_pane_width_by_yielding_the_cursor_act
     app.input_push('n');
     app.submit_comment(); // a written comment adds `s send 1` to row 1
 
-    // The status is the only answer `s` gives, and a reviewr pane is around 40 columns wide, so
-    // the cursor's actions yield to it: the `?` panel repeats every action and nothing repeats the
-    // status.
-    app.status = "no agent here — copy to the clipboard instead".to_string();
+    // At 40 columns the actions yield to the status, which nothing else repeats.
+    app.status = "no agent in this workspace, press y to copy".to_string();
     let narrow = footer_line(&render_at(&app, 40));
-    assert!(narrow.contains("no agent here"), "the refusal shows at 40 columns:\n{narrow}");
+    assert!(narrow.contains("no agent in"), "the refusal shows at 40 columns:\n{narrow}");
     assert!(narrow.contains("s send 1"), "send never drops:\n{narrow}");
     assert!(narrow.trim_end().ends_with('?'), "the `?` never drops:\n{narrow}");
     assert!(!narrow.contains("d delete"), "the cursor's actions yield to the status:\n{narrow}");
@@ -754,7 +788,7 @@ fn the_footer_shows_the_sends_outcome_at_a_pane_width_by_yielding_the_cursor_act
     // With room for both, nothing yields.
     let wide = footer_line(&render_at(&app, 120));
     assert!(
-        wide.contains("no agent here — copy to the clipboard instead"),
+        wide.contains("no agent in this workspace, press y to copy"),
         "a wide row shows the whole refusal:\n{wide}"
     );
     assert!(wide.contains("d delete"), "and keeps the cursor's actions:\n{wide}");
@@ -764,20 +798,16 @@ fn the_footer_shows_the_sends_outcome_at_a_pane_width_by_yielding_the_cursor_act
     assert!(!tiny.contains("agent"), "no room for a legible message, so none is painted:\n{tiny}");
     assert!(tiny.contains("s send 1"), "send still never drops:\n{tiny}");
 
-    // A truncated status never pushes the `?` off the right edge, at any width that fits row 1's
-    // own fixed parts. Below 14 columns the shed primary and `send` overflow it on their own, with
-    // no status in play at all.
+    // A status never pushes `?` off, at any width row 1's fixed parts fit (14+).
     for w in 14..=140u16 {
         let row = footer_line(&render_at(&app, w));
         assert!(row.trim_end().ends_with('?'), "the `?` left the row at width {w}:\n{row}");
     }
 
-    // `s` is also the comments list's primary, so a refusal has to reach the reviewer there too.
-    // The list has no `?`, so its trailing `…` is the only promise the trimmed actions exist, and
-    // the status leaves room for it.
+    // The comments list shows the status too, keeping room for its `…`.
     app.open_list();
     let listed = footer_line(&render_at(&app, 40));
-    assert!(listed.contains("no agent here"), "the refusal shows in the list at 40:\n{listed}");
+    assert!(listed.contains("no agent in"), "the refusal shows in the list at 40:\n{listed}");
     assert!(listed.contains("s send 1"), "send never drops in the list either:\n{listed}");
     assert!(listed.trim_end().ends_with('…'), "the trimmed actions keep their `…`:\n{listed}");
 }
@@ -859,8 +889,7 @@ fn the_expansion_caps_so_the_body_keeps_its_rows() {
     let mut app = edited_app();
     on_changed_line(&mut app);
     app.toggle_keys();
-    // On a short pane the wrapped bands would want more rows than fit, but the footer is capped so
-    // the body keeps its Min(3).
+    // A short pane caps the footer so the body keeps 3 rows.
     let body = ui::body_rect(Rect::new(0, 0, 40, 6), &app);
     assert!(body.height >= 3, "the body keeps at least three rows: got {}", body.height);
 }
@@ -879,12 +908,46 @@ fn the_pr_footer_keeps_the_open_action_when_the_state_line_is_long() {
         merge: Merge::Conflicting, // a long state line: conflicts · behind · failing · +more
         sync: Sync::Behind(3),
         checks: vec![Check { name: "ci".into(), status: CheckStatus::Failure }],
-        truncated: true,
+        comments_truncated: true,
+        checks_truncated: true,
         ..common::pr_snapshot()
     }));
     // At narrow width the state line is capped so the primary `o open ↗` is never crowded off.
     let footer = footer_line(&render_at(&app, 60));
     assert!(footer.contains("o open"), "the open action survives a long state line:\n{footer}");
+}
+
+#[test]
+fn the_pr_footer_names_a_capped_list_in_the_pane() {
+    use herdr_reviewr::app::Tab;
+    use herdr_reviewr::forge::{Check, CheckStatus, PrSnapshot, PrView};
+    let r = Repo::init();
+    r.write("x.rs", "y\n");
+    r.commit_all("init");
+    let mut app = app_on(&r);
+    app.set_tab(Tab::Pr).unwrap();
+    app.pr = PrView::Pr(Box::new(PrSnapshot { comments_truncated: true, ..common::pr_snapshot() }));
+    let footer = footer_line(&render(&app));
+    assert!(footer.contains("newest 100 comments"), "{footer}");
+    assert!(!footer.contains("+more on"), "{footer}");
+
+    app.pr = PrView::Pr(Box::new(PrSnapshot {
+        checks: vec![Check { name: "ci".into(), status: CheckStatus::Success }],
+        checks_truncated: true,
+        ..common::pr_snapshot()
+    }));
+    let footer = footer_line(&render(&app));
+    assert!(footer.contains("newest 100 checks"), "{footer}");
+    assert!(!footer.contains("+more on"), "{footer}");
+
+    app.pr = PrView::Pr(Box::new(PrSnapshot {
+        comments_truncated: true,
+        checks_truncated: true,
+        ..common::pr_snapshot()
+    }));
+    let footer = footer_line(&render(&app));
+    assert!(footer.contains("newest 100 comments"), "{footer}");
+    assert!(footer.contains("newest 100 checks"), "{footer}");
 }
 
 #[test]
@@ -904,8 +967,7 @@ fn pr_header_names_the_resolved_branch_and_marks_a_fork() {
             ..common::pr_snapshot()
         }))
     };
-    // The header shows the branch that resolved — it can differ from the local branch —
-    // and marks a fork head, so a same-named fork PR is visible.
+    // The header shows the resolved head branch and marks a fork.
     app.pr = snap(false);
     let header = render(&app).lines().next().unwrap().to_string();
     assert!(header.contains("persiyanov/feature"), "resolved branch in the header:\n{header}");
@@ -948,7 +1010,7 @@ fn pr_empty_states_are_calm() {
     app.pr = PrView::Detached;
     let out = render(&app);
     assert!(
-        out.contains("No pull request found — HEAD is detached."),
+        out.contains("No pull request for a detached HEAD."),
         "detached wording stays factual:\n{out}"
     );
     app.pr = PrView::GitError("git remote get-url upstream failed".to_string());
@@ -1070,8 +1132,7 @@ const AREA: Rect = Rect { x: 0, y: 0, width: 140, height: 40 };
 #[test]
 fn header_clicks_map_to_the_scope_chip() {
     let app = edited_app(); // scope uncommitted, no comments
-    // Scan the header row instead of hardcoding columns, so the test survives changes
-    // to the label text.
+    // Scan the header rather than hardcode columns.
     let scope: Vec<u16> = (0..AREA.width)
         .filter(|&c| ui::hit_header(AREA, &app, app.keymap(), c, 0) == Some(HeaderHit::Scope))
         .collect();
@@ -1100,8 +1161,7 @@ fn file_and_diff_clicks_map_to_row_indices() {
     // With the list scrolled down, the top visible row maps to that scrolled-to index.
     assert_eq!(ui::hit_file(AREA, &app, 120, 2, 50, 7), Some(7));
     assert_eq!(ui::hit_file(AREA, &app, 120, 3, 50, 7), Some(8));
-    // The wheel routes by pointer: a column in the navigator is "in" the file list,
-    // one in the read pane is not.
+    // The wheel routes by the pane under the pointer.
     assert!(ui::in_files_pane(AREA, &app, 120, 3));
     assert!(!ui::in_files_pane(AREA, &app, 10, 3));
     // Left pane: diff rows map top-down to diff-line indices.
@@ -1109,9 +1169,7 @@ fn file_and_diff_clicks_map_to_row_indices() {
     let heights = ui::diff_row_heights(&app, AREA);
     assert_eq!(ui::hit_diff(AREA, &app, 10, 2, &heights, 0), Some(0));
     assert_eq!(ui::hit_diff(AREA, &app, 10, 3, &heights, 0), Some(1));
-    // With a nonzero scroll and wrapped (multi-row) lines, the click must skip the
-    // scrolled-off rows and account for each visible row's display height. Rows are
-    // 2 tall each; diff_scroll=1 puts row index 1 at the top of the pane (inner.y == 2).
+    // Rows 2 tall, scrolled by 1: row 1 tops the pane at inner.y == 2.
     let tall = [2usize, 2, 2, 2];
     assert_eq!(ui::hit_diff(AREA, &app, 10, 2, &tall, 1), Some(1)); // top visible row
     assert_eq!(ui::hit_diff(AREA, &app, 10, 3, &tall, 1), Some(1)); // its second display row
@@ -1233,17 +1291,18 @@ fn pr_focus_border_tracks_tab_between_navigator_and_read_pane() {
     let read_x = (body.x..body.x + body.width)
         .find(|&x| ui::in_diff_pane(AREA, &app, x, body.y + 4))
         .unwrap();
-    let (blue, surface2) = (app.palette().blue, app.palette().surface2);
+    let (accent, border) =
+        (app.palette().mark(Ink::Accent, Fill::Base), app.palette().mark(Ink::Border, Fill::Base));
 
     let focused_nav = render_buffer(&app);
-    assert_eq!(focused_nav.cell((nav_x, body.y + 4)).unwrap().fg, blue);
-    assert_eq!(focused_nav.cell((read_x, body.y + 4)).unwrap().fg, surface2);
+    assert_eq!(focused_nav.cell((nav_x, body.y + 4)).unwrap().fg, accent);
+    assert_eq!(focused_nav.cell((read_x, body.y + 4)).unwrap().fg, border);
 
     handle_key(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), AREA, &Keymap::default())
         .unwrap();
     let focused_read = render_buffer(&app);
-    assert_eq!(focused_read.cell((nav_x, body.y + 4)).unwrap().fg, surface2);
-    assert_eq!(focused_read.cell((read_x, body.y + 4)).unwrap().fg, blue);
+    assert_eq!(focused_read.cell((nav_x, body.y + 4)).unwrap().fg, border);
+    assert_eq!(focused_read.cell((read_x, body.y + 4)).unwrap().fg, accent);
 }
 
 #[test]
@@ -1299,7 +1358,7 @@ fn a_binary_file_shows_the_no_line_comments_message() {
     app.select_file(idx).unwrap();
 
     let out = render(&app);
-    assert!(out.contains("binary — no line comments"), "binary diff message shown:\n{out}");
+    assert!(out.contains("binary file · no line comments"), "binary diff message shown:\n{out}");
 }
 
 #[test]
@@ -1345,14 +1404,16 @@ fn open_list_renders_the_comments_overlay() {
 
 #[test]
 fn last_turn_without_an_agent_says_the_worktree_is_empty() {
-    // owns when membership counts as observed; owns the
-    // wording. Only a sample that found no member may say the worktree is empty.
+    // Only a sample that found no member may say the worktree is empty.
     let r = Repo::init();
     r.write("a.rs", "a\n");
     r.commit_all("init");
     let mut app = App::new(r.path_buf(), Scope::LastTurn, None);
     app.reload().unwrap();
-    app.sync_agents_present(Some(false));
+    app.sync_turn(herdr_reviewr::turn::TurnReport {
+        agents_present: Some(false),
+        ..Default::default()
+    });
     let out = render(&app);
     assert!(out.contains("[last turn]"), "the scope chip reads last turn");
     assert!(out.contains("no agent works here"), "the empty-worktree state shows");
@@ -1365,15 +1426,17 @@ fn last_turn_with_an_agent_and_no_turn_yet_waits_for_the_first() {
     r.commit_all("init");
     let mut app = App::new(r.path_buf(), Scope::LastTurn, None);
     app.reload().unwrap();
-    app.sync_agents_present(Some(true));
+    app.sync_turn(herdr_reviewr::turn::TurnReport {
+        agents_present: Some(true),
+        ..Default::default()
+    });
     let out = render(&app);
     assert!(out.contains("waiting for the first turn"), "the pre-turn state shows");
 }
 
 #[test]
 fn last_turn_before_the_first_sample_waits_rather_than_asserting_emptiness() {
-    // The pre-poll frame has observed nothing, so it may wait but not claim the worktree
-    // is empty — stale is allowed, wrong is not (Continuity).
+    // Before any poll it may wait, never claim emptiness (Continuity).
     let r = Repo::init();
     r.write("a.rs", "a\n");
     r.commit_all("init");
@@ -1435,10 +1498,10 @@ fn all_files_empty_pane_reads_select_a_file() {
 fn renders_a_light_theme_without_panic() {
     let mut app = edited_app();
     app.set_cli_theme(Some("catppuccin-latte".to_string()));
-    // Driving the full render path with a derived light palette must not panic, and a Latte
-    // color (the focused pane's blue border) reaches the painted buffer.
+    // A derived light palette renders, and its accent reaches the buffer.
     let buf = render_buffer(&app);
-    let latte_blue = herdr_reviewr::theme::resolve(Some("catppuccin-latte")).palette.blue;
+    let latte = herdr_reviewr::theme::resolve(Some("catppuccin-latte")).palette;
+    let latte_blue = latte.mark(Ink::Accent, Fill::Base);
     let painted = (0..40)
         .flat_map(|y| (0..140).map(move |x| (x, y)))
         .any(|(x, y)| buf.cell((x, y)).is_some_and(|c| c.fg == latte_blue));
@@ -1468,8 +1531,7 @@ fn hints_show_the_first_bound_key() {
     assert!(!out.contains("3 PR"), "the replaced digit is gone:\n{out}");
 }
 
-/// The header columns `hit_header` maps to `tab` under `keymap`, scanned instead of hardcoded
-/// so the tests survive changes to the label text and gaps.
+/// The header columns `hit_header` maps to `tab`, scanned.
 fn tab_hit_cols(app: &App, keymap: &herdr_reviewr::keymap::Keymap, tab: Tab) -> Vec<u16> {
     let area = Rect::new(0, 0, 140, 40);
     (0..140)
@@ -1497,8 +1559,7 @@ fn header_tab_hits_align_with_wide_hint_keys() {
     let out = render(&app);
     // The wide hint spans two buffer cells, so the dump shows a placeholder space after it.
     assert!(out.contains("ㅊ  Changes"), "the wide hint renders:\n{out}");
-    // Each rendered label must be clickable at its own drawn column (one dumped char per cell,
-    // so the char offset of the label in row 0 is its column).
+    // Each label is clickable where it is drawn.
     let row0 = out.lines().next().unwrap().to_string();
     let col_of = |needle: &str| row0[..row0.find(needle).unwrap()].chars().count() as u16;
     let area = Rect::new(0, 0, 140, 40);
@@ -1513,33 +1574,50 @@ fn header_tab_hits_align_with_wide_hint_keys() {
 }
 
 #[test]
-fn the_markdown_preview_renders_styled_lines_without_a_gutter() {
+fn a_markdown_file_paints_rendered_rows_numbered_by_block() {
     let r = Repo::init();
     r.write("README.md", "# Install\n\nRun `cargo test` for **all** checks.\n");
     r.commit_all("init");
-    let mut app = app_on(&r);
+    let mut app = app_on_rendered(&r);
     enter_tab(&mut app, Tab::AllFiles);
 
-    // Source view: raw markdown, and the footer surfaces the way into the preview.
+    // Rendered by default, blocks numbered by source line, the footer offering source.
     app.focus = Focus::Diff;
+    let out = render(&app);
+    assert!(out.contains("  1 Install"), "the heading's row carries line 1:\n{out}");
+    assert!(!out.contains("# Install"), "the # markers are gone rendered:\n{out}");
+    assert!(!out.contains("**all**"), "emphasis markers are consumed:\n{out}");
+    assert!(out.contains("  3 Run cargo test"), "the paragraph's row carries line 3:\n{out}");
+    let footer = out.lines().last().unwrap();
+    assert!(footer.contains("m source"), "the footer leads to source:\n{footer}");
+    assert!(footer.contains("c comment"), "rendered rows take comments:\n{footer}");
+
+    // Source view: raw markdown, and the footer leads back.
+    app.toggle_rendered();
     let source = render(&app);
     assert!(source.contains("# Install"), "source shows raw markdown:\n{source}");
     let footer = source.lines().last().unwrap();
-    assert!(footer.contains("m preview"), "source discovers the preview:\n{footer}");
-
-    app.toggle_preview();
-    let out = render(&app);
-    assert!(out.contains("Install"), "the heading text renders:\n{out}");
-    assert!(!out.contains("# Install"), "the # markers are gone in the preview:\n{out}");
-    assert!(!out.contains("**all**"), "emphasis markers are consumed:\n{out}");
-    assert!(!out.contains("  1 "), "the preview has no line-number gutter:\n{out}");
-    let footer = out.lines().last().unwrap();
-    assert!(footer.contains("m source"), "the footer leads back to source:\n{footer}");
-    assert!(!footer.contains("c comment"), "no comment key in the preview:\n{footer}");
+    assert!(footer.contains("m rendered"), "source leads back to the rendered view:\n{footer}");
 }
 
 #[test]
-fn a_deleted_markdown_file_offers_no_preview_in_the_footer() {
+fn a_block_is_numbered_on_its_content_never_on_the_gap_above_it() {
+    let r = Repo::init();
+    r.write("README.md", "> a\n>\n> b\n\n```rust\nlet x = 1;\n```\n");
+    r.commit_all("init");
+    let mut app = app_on_rendered(&r);
+    enter_tab(&mut app, Tab::AllFiles);
+    app.focus = Focus::Diff;
+    let out = render(&app);
+    // A quote's second paragraph: its `▎` gap row is no content, so the number sits on `b`.
+    assert!(out.contains("  3 ▎ b"), "the quote's block numbers its text:\n{out}");
+    assert!(!out.lines().any(|l| l.contains("  3 ▎ ") && !l.contains('b')), "{out}");
+    // A fenced block owns its fences and numbers its code.
+    assert!(out.contains("  5   let x = 1;"), "the code block numbers its code:\n{out}");
+}
+
+#[test]
+fn a_deleted_markdown_file_offers_no_rendered_toggle_in_the_footer() {
     let r = Repo::init();
     r.write("gone.md", "# Doc\n\nbody\n");
     r.commit_all("init");
@@ -1548,12 +1626,11 @@ fn a_deleted_markdown_file_offers_no_preview_in_the_footer() {
     assert_eq!(app.diff_path.as_deref(), Some("gone.md"));
     app.focus = Focus::Diff;
 
-    // The deletion rows are commentable, but a deleted file has no current content, so
-    // the footer never offers the inert preview toggle.
+    // A deleted file never offers the rendered toggle.
     let out = render(&app);
     let footer = out.lines().last().unwrap();
     assert!(footer.contains("c comment"), "a deletion row is commentable:\n{footer}");
-    assert!(!footer.contains("m preview"), "a deleted file offers no preview:\n{footer}");
+    assert!(!footer.contains("m rendered"), "a deleted file offers no rendered view:\n{footer}");
 }
 
 #[test]
@@ -1704,10 +1781,7 @@ fn pr_nav_clicks_map_the_description_and_comment_rows() {
         ..common::pr_snapshot()
     }));
 
-    // Nav layout: description, blank, checks header, 1 check, blank, comments header,
-    // then the comments. The nav inner starts one row under the tab bar's border. A click
-    // resolves through the display-row map and the row's cursor, the same pair the release
-    // path uses.
+    // Description, blank, checks header, a check, blank, comments header, comments.
     let area = Rect::new(0, 0, 140, 40);
     let x = 130; // inside the nav pane
     let hit = |app: &App, y: u16| {
@@ -1795,8 +1869,7 @@ fn pr_navigator_scroll_is_independent_and_preserved() {
     assert!(scrolled.contains("@author-00"), "the wheel exposes overflowed comments:\n{scrolled}");
     assert_eq!(app.pr_selected_comment().map(|c| c.author.clone()), selected);
 
-    // Click a comment that is not already selected: the click acts at the release
-    // , so it takes a press and its same-row release.
+    // A click acts at release, so press and release an unselected comment.
     let current = app.pr_selected_comment().map(|c| c.author.clone());
     let (clicked_row, clicked_author) = scrolled
         .lines()
@@ -2041,7 +2114,7 @@ fn markdown_links_paint_click_regions_and_the_guard_gates_them() {
 }
 
 #[test]
-fn an_anchor_click_scrolls_the_preview_to_its_heading() {
+fn an_anchor_click_moves_the_rendered_cursor_to_its_heading() {
     let mut md = String::from(
         "# Top
 
@@ -2062,32 +2135,25 @@ the target body
     let r = Repo::init();
     r.write("doc.md", &md);
     r.commit_all("init");
-    let mut app = app_on(&r);
+    let mut app = app_on_rendered(&r);
     enter_tab(&mut app, Tab::AllFiles);
 
-    // In source view an anchor click is inert: no anchors are painted there.
+    // In source view an anchor click is inert: no heading anchors are rendered there.
+    app.toggle_rendered();
     let _ = render(&app);
     app.open_link("#section-two");
-    assert_eq!(app.preview_scroll, 0, "source view ignores anchor destinations");
+    assert_eq!(app.diff_cursor, 0, "source view ignores anchor destinations");
 
-    app.toggle_preview();
-    let _ = render(&app); // paint: anchors and link regions note themselves
-
-    assert_eq!(app.preview_scroll, 0);
+    app.toggle_rendered();
+    let _ = render(&app);
+    assert_eq!(app.diff_cursor, 0);
     app.open_link("#section-two");
-    assert!(app.preview_scroll > 40, "the preview jumped to the heading: {}", app.preview_scroll);
+    assert!(app.diff_cursor > 40, "the cursor jumped to the heading: {}", app.diff_cursor);
+    assert_eq!(app.visible[app.diff_cursor].text(), "Section Two");
+    assert_eq!(app.diff_scroll, app.diff_cursor, "the heading tops the pane");
     let out = render(&app);
-    assert!(
-        out.contains("Section Two"),
-        "the heading is on screen:
-{out}"
-    );
-    assert!(
-        !out.contains("# Top"),
-        "the top scrolled away:
-{out}"
-    );
-    assert!(out.contains('┃'), "an overflowing preview shows the scrollbar thumb:\n{out}");
+    assert!(out.contains("Section Two"), "the heading is on screen:\n{out}");
+    assert!(!out.contains("jump go"), "the top scrolled away:\n{out}");
 }
 
 #[test]
@@ -2104,8 +2170,7 @@ fn a_body_that_fits_the_pane_shows_no_scrollbar() {
     let out = render(&app);
     assert!(!out.contains('┃'), "content that fits paints no thumb:\n{out}");
 
-    // The same pane paints the thumb once its body overflows, so the absence above
-    // proves fitting content, not a dead scrollbar.
+    // Overflowing, the same pane paints the thumb, so the absence above is real.
     let mut long = String::new();
     for i in 0..80 {
         let _ = writeln!(long, "line {i}\n");
@@ -2116,51 +2181,80 @@ fn a_body_that_fits_the_pane_shows_no_scrollbar() {
 }
 
 #[test]
-fn the_preview_paints_link_regions_and_names_itself_in_the_title() {
+fn rendered_rows_paint_link_and_details_regions() {
     let r = Repo::init();
-    r.write("README.md", "# Install\n\nsee [docs](https://docs.example/x)\n");
+    r.write(
+        "README.md",
+        "# Install\n\nsee [docs](https://docs.example/x)\n\n\
+         <details>\n<summary>More</summary>\n\nhidden body\n\n</details>\n",
+    );
     r.commit_all("init");
-    let mut app = app_on(&r);
+    let mut app = app_on_rendered(&r);
     enter_tab(&mut app, Tab::AllFiles);
+    let cell_of = |buf: &Buffer, needle: &str| -> (u16, u16) {
+        let out = dump(buf);
+        let (y, line) =
+            out.lines().enumerate().find(|(_, l)| l.contains(needle)).expect("painted needle");
+        let x = line[..line.find(needle).unwrap()].chars().count();
+        (u16::try_from(x).unwrap(), u16::try_from(y).unwrap())
+    };
 
+    // The link's first cell resolves; the cell before it does not.
+    let buf = render_buffer(&app);
+    assert!(dump(&buf).contains("README.md · rendered"), "the title names the mode");
+    let (x, y) = cell_of(&buf, "docs");
+    assert_eq!(app.painted_link_at(x, y).as_deref(), Some("https://docs.example/x"));
+    assert_eq!(app.painted_link_at(x - 1, y), None, "the region starts at the link text");
+
+    // A click on the summary opens the disclosure in place.
+    let (x, y) = cell_of(&buf, "More");
+    assert_eq!(app.painted_details_at(x, y).as_deref(), Some("More#0"));
+    assert!(!dump(&buf).contains("hidden body"), "the disclosure starts collapsed");
+    let area = Rect::new(0, 0, 140, 40);
+    let heights = ui::diff_row_heights(&app, area);
+    let keymap = Keymap::default();
+    for kind in [
+        MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left),
+        MouseEventKind::Up(ratatui::crossterm::event::MouseButton::Left),
+    ] {
+        let m = MouseEvent { kind, column: x, row: y, modifiers: KeyModifiers::NONE };
+        handle_mouse(&mut app, m, area, &heights, &keymap, &herdr_reviewr::export::Clipboard)
+            .unwrap();
+    }
+    assert!(render(&app).contains("hidden body"), "the click opened the disclosure");
+
+    // Source paints no regions.
+    app.toggle_rendered();
     let source = render(&app);
-    assert!(!source.contains("· preview"), "source view has no preview marker");
-    let miss = first_painted_link(&app);
-    assert_eq!(miss, None, "raw source paints no link regions");
-
-    app.toggle_preview();
-    let out = render(&app);
-    assert!(out.contains("README.md · preview"), "the title names the mode:\n{out}");
-    let hit = first_painted_link(&app);
-    assert_eq!(hit.as_deref(), Some("https://docs.example/x"));
+    assert!(!source.contains("· rendered"), "source view has no rendered marker");
+    assert_eq!(first_painted_link(&app), None, "raw source paints no link regions");
 }
 
 #[test]
-fn the_changes_tab_paints_the_markdown_preview() {
+fn the_changes_tab_paints_rendered_markdown() {
     let r = Repo::init();
     r.write("README.md", "# Install\n");
     r.commit_all("init");
     r.write("README.md", "# Install\n\nRun `cargo test` for **all** checks.\n");
-    let mut app = app_on(&r);
+    let mut app = app_on_rendered(&r);
     app.focus = Focus::Diff;
 
-    // The Changes diff shows raw markdown, and the footer surfaces the way into the preview.
+    // The Changes tab opens the markdown file rendered and names the mode in the title.
+    let out = render(&app);
+    assert!(out.contains("README.md · rendered"), "the title names the mode:\n{out}");
+    assert!(out.contains("Install"), "the heading text renders:\n{out}");
+    assert!(!out.contains("# Install"), "the # markers are gone rendered:\n{out}");
+    // "checks" exists only on the new side.
+    assert!(out.contains("checks"), "the render shows the new-side content:\n{out}");
+    let footer = out.lines().last().unwrap();
+    assert!(footer.contains("m source"), "the footer leads to the diff:\n{footer}");
+
+    // The toggle paints the diff of the raw markdown.
+    app.toggle_rendered();
     let source = render(&app);
     assert!(source.contains("# Install"), "the diff shows raw markdown:\n{source}");
     let footer = source.lines().last().unwrap();
-    assert!(footer.contains("m preview"), "the diff discovers the preview:\n{footer}");
-
-    // The toggle paints the rendered document over the diff and names the mode in the title.
-    app.toggle_preview();
-    let out = render(&app);
-    assert!(out.contains("README.md · preview"), "the title names the mode:\n{out}");
-    assert!(out.contains("Install"), "the heading text renders:\n{out}");
-    assert!(!out.contains("# Install"), "the # markers are gone in the preview:\n{out}");
-    // "checks" is on the new side only (the committed side is the bare heading), so this
-    // proves the preview renders current content, not the old version being diffed.
-    assert!(out.contains("checks"), "the preview renders the new-side content:\n{out}");
-    let footer = out.lines().last().unwrap();
-    assert!(footer.contains("m source"), "the footer leads back to the diff:\n{footer}");
+    assert!(footer.contains("m rendered"), "the diff leads back:\n{footer}");
 }
 
 #[test]
@@ -2174,14 +2268,13 @@ fn an_uppercase_unicode_anchor_still_finds_its_heading() {
     let r = Repo::init();
     r.write("doc.md", &md);
     r.commit_all("init");
-    let mut app = app_on(&r);
+    let mut app = app_on_rendered(&r);
     enter_tab(&mut app, Tab::AllFiles);
-    app.toggle_preview();
     let _ = render(&app);
 
     // The click side must Unicode-lowercase like the slugger: #ÜBER-ZIEL → über-ziel.
     app.open_link("#ÜBER-ZIEL");
-    assert!(app.preview_scroll > 40, "the jump matched the slug: {}", app.preview_scroll);
+    assert!(app.diff_cursor > 40, "the jump matched the slug: {}", app.diff_cursor);
 }
 
 #[test]
@@ -2217,13 +2310,103 @@ fn an_anchor_in_a_comment_body_jumps_past_the_snippet_offset() {
     let out = render(&app);
     assert!(out.contains("new"), "the snippet paints above the body:\n{out}");
 
-    // The anchor stores its content line snippet-offset included, so the jump lands on
-    // the heading, scrolling the snippet and the body's top out of view.
+    // The jump lands on the heading, past the snippet.
     app.open_link("#target");
     let out = render(&app);
     assert!(out.contains("Target"), "the heading is on screen:\n{out}");
     assert!(!out.contains("new"), "the snippet scrolled away:\n{out}");
     assert!(!out.contains("jump go"), "the body's top scrolled away:\n{out}");
+}
+
+#[test]
+fn a_finding_paints_its_replies_in_the_read_pane() {
+    use herdr_reviewr::app::Tab;
+    use herdr_reviewr::forge::{Comment, CommentKind, PrSnapshot, PrView, Reply};
+    let r = Repo::init();
+    r.write("x.rs", "y\n");
+    r.commit_all("init");
+    let mut app = app_on(&r);
+    app.set_tab(Tab::Pr).unwrap();
+    app.pr = PrView::Pr(Box::new(PrSnapshot {
+        comments: vec![Comment {
+            kind: CommentKind::Finding,
+            author: "codex".into(),
+            author_is_bot: true,
+            anchor: "x.rs:1".into(),
+            place: Some(herdr_reviewr::forge::FindingPlace::from_anchor(
+                "x.rs:1",
+                Some(herdr_reviewr::model::Side::New),
+            )),
+            body: "the finding".into(),
+            replies: vec![Reply {
+                author: "persijano".into(),
+                author_is_bot: false,
+                body: "Addressed in abc".into(),
+                created_at: "2026-06-27T11:30:00Z".into(),
+            }],
+            ..common::comment()
+        }],
+        ..common::pr_snapshot()
+    }));
+    let out = render(&app);
+    assert!(out.contains("the finding"), "{out}");
+    assert!(out.contains("@codex · "), "root byline with age:\n{out}");
+    assert!(out.contains("@persijano · "), "reply byline with age:\n{out}");
+    assert!(out.contains("Addressed in abc"), "{out}");
+    assert!(out.contains('─'), "a rule separates turns:\n{out}");
+    assert!(!out.contains("open on"), "{out}");
+    assert!(!out.contains("↳"), "{out}");
+}
+
+#[test]
+fn details_expand_on_the_pr_tab_and_reset_on_row_change() {
+    use herdr_reviewr::app::Tab;
+    use herdr_reviewr::forge::{Comment, PrSnapshot, PrView};
+    let r = Repo::init();
+    r.write("x.rs", "y\n");
+    r.commit_all("init");
+    let mut app = app_on(&r);
+    app.set_tab(Tab::Pr).unwrap();
+    let body = "<details> <summary>About Codex</summary>\n\nchrome lives here\n\n</details>";
+    app.pr = PrView::Pr(Box::new(PrSnapshot {
+        comments: vec![
+            Comment { author: "codex".into(), body: body.into(), ..common::comment() },
+            Comment { author: "ann".into(), body: "plain".into(), ..common::comment() },
+        ],
+        ..common::pr_snapshot()
+    }));
+    let out = render(&app);
+    assert!(out.contains("About Codex"), "{out}");
+    assert!(!out.contains("chrome lives here"), "{out}");
+
+    app.expand_pr_details();
+    let out = render(&app);
+    assert!(out.contains("chrome lives here"), "{out}");
+
+    app.apply_pr(PrView::Pr(Box::new(PrSnapshot {
+        comments: vec![
+            Comment { author: "codex".into(), body: body.into(), ..common::comment() },
+            Comment { author: "ann".into(), body: "plain".into(), ..common::comment() },
+        ],
+        ..common::pr_snapshot()
+    })));
+    let out = render(&app);
+    assert!(out.contains("chrome lives here"), "same thread keeps it open:\n{out}");
+
+    app.pr_move(1);
+    let out = render(&app);
+    assert!(out.contains("plain"), "{out}");
+    assert!(!out.contains("chrome lives here"), "row change collapses:\n{out}");
+
+    app.pr_move(-1);
+    let _ = render(&app);
+    let hit = (0..40u16)
+        .flat_map(|y| (0..140u16).map(move |x| (x, y)))
+        .find_map(|(x, y)| app.painted_details_at(x, y));
+    let key = hit.expect("summary is clickable after a paint");
+    app.toggle_details(&key);
+    let out = render(&app);
+    assert!(out.contains("chrome lives here"), "click opens:\n{out}");
 }
 
 // In-file find rendering.
@@ -2252,8 +2435,8 @@ fn the_find_band_and_match_highlight_paint() {
     assert!(out.contains("1/2"), "the band shows the cursor's ordinal over the total:\n{out}");
 
     // A matched character reverses to the bright fill with dark text, so it reads over any row.
-    let fill = app.palette().yellow;
-    let ink = app.palette().surface0;
+    let fill = app.palette().fill(Fill::Highlight);
+    let ink = app.palette().ink(Ink::Text, Fill::Highlight);
     let highlighted = (0..40u16).flat_map(|y| (0..140u16).map(move |x| (x, y))).any(|(x, y)| {
         buf.cell((x, y)).is_some_and(|c| c.symbol() == "t" && c.bg == fill && c.fg == ink)
     });
@@ -2262,7 +2445,7 @@ fn the_find_band_and_match_highlight_paint() {
 
 // Search screen rendering.
 mod search_screen_render {
-    use super::{common, dump, render, render_size};
+    use super::{Fill, common, dump, render, render_size};
     use common::{Repo, app_on, enter_tab};
     use herdr_reviewr::app::{App, Mode, Tab};
     use herdr_reviewr::keymap::default_keymap;
@@ -2515,7 +2698,7 @@ mod search_screen_render {
         let style = buf.cell((x, y)).expect("cell").style();
         assert_eq!(
             style.bg,
-            Some(app.palette().match_hl),
+            Some(app.palette().fill(Fill::Highlight)),
             "the hit's matched span wears the match highlight: {style:?}"
         );
         assert!(!out.contains(" 1 line_1\n"), "the hit is centered, not previewed from the top");
@@ -2529,10 +2712,7 @@ mod search_screen_render {
 
     #[test]
     fn preview_highlight_lands_on_the_match_under_indentation() {
-        // The worker trims each grep line's leading indentation and reports offsets into the
-        // trimmed text; the preview keeps the true indentation, so the highlight must shift
-        // over it and still cover the match, not slide left into the whitespace or the
-        // preceding tokens.
+        // The engine's offsets skip indentation the preview keeps; the highlight must shift.
         let repo = Repo::init();
         let mut lines: Vec<String> = (1..=60).map(|i| format!("let x{i} = {i};")).collect();
         lines[29] = "    fn resolve() {}".to_string(); // line 30, four-space indented
@@ -2559,8 +2739,7 @@ mod search_screen_render {
 
         let buf = render_size(&app, 140, 40);
         let out = dump(&buf);
-        // The results row above is correctly trimmed; assert on the preview row, which keeps
-        // the true indentation — that is where the trimmed spans had to be shifted.
+        // The preview row is where the spans had to shift.
         let preview_at =
             out.lines().position(|l| l.contains("─ preview")).expect("the preview divider");
         let below = out
@@ -2573,14 +2752,14 @@ mod search_screen_render {
         let rx = line.find("resolve").unwrap() as u16;
         assert_eq!(
             buf.cell((rx, y)).unwrap().style().bg,
-            Some(app.palette().match_hl),
+            Some(app.palette().fill(Fill::Highlight)),
             "the highlight lands on the match under indentation",
         );
         // The indentation and the preceding `fn ` keep the cursor band, not the match highlight.
         let fx = line.find("fn ").unwrap() as u16;
         assert_ne!(
             buf.cell((fx, y)).unwrap().style().bg,
-            Some(app.palette().match_hl),
+            Some(app.palette().fill(Fill::Highlight)),
             "the highlight did not slide left into the un-trimmed indentation",
         );
     }
@@ -2622,8 +2801,7 @@ mod search_screen_render {
 
     #[test]
     fn an_elided_file_result_still_highlights_the_visible_match() {
-        // A head-elided path must still mark a match that survives in the shown tail — the
-        // highlight is unconditional, remapped across the elision, not dropped.
+        // A head-elided path still marks a match in its shown tail.
         let repo = Repo::init();
         let path = "aaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbb/target_match.rs";
         repo.write(path, "x\n");
@@ -2650,7 +2828,7 @@ mod search_screen_render {
         let tx = line.find("target").unwrap() as u16;
         assert_eq!(
             buf.cell((tx, y)).unwrap().style().bg,
-            Some(app.palette().match_hl),
+            Some(app.palette().fill(Fill::Highlight)),
             "the match highlight survives the head-elision on the visible tail",
         );
     }
@@ -2662,8 +2840,7 @@ mod search_screen_render {
         repo.commit_all("c");
         let mut app = open_on_all_files(&repo);
         land(&mut app, SearchResults::default()); // warm, so the chips have a fixed width
-        // The caret sits at the end of the query; a band narrower than the query must
-        // scroll its head off and keep the tail (and caret) on screen.
+        // A narrow band scrolls the head off, keeping the tail and caret.
         let query = "aaaaHEAD_bbbbccccddddeeeeffffgggg_TAILzzzz";
         for c in query.chars() {
             key(&mut app, KeyCode::Char(c));
@@ -2675,8 +2852,7 @@ mod search_screen_render {
 
     #[test]
     fn a_changed_file_result_shows_its_marker_and_stats() {
-        // A Files result on an uncommitted file wears the same change marker and stats as the
-        // file list, alongside the match highlight.
+        // A Files result wears the file list's marker and stats.
         let repo = Repo::init();
         repo.write("a.rs", "one\n");
         repo.commit_all("c");
@@ -2700,16 +2876,14 @@ mod search_screen_render {
         let x = row.find("a.rs").unwrap() as u16;
         assert_eq!(
             buf.cell((x, y)).expect("cell").style().bg,
-            Some(app.palette().match_hl),
+            Some(app.palette().fill(Fill::Highlight)),
             "the match highlight lands on the matched path character",
         );
     }
 
     #[test]
     fn a_poll_refreshes_the_open_preview_in_place() {
-        // A landed poll rebuilds the previewed file's diff in place, so the preview follows
-        // the worktree while the held results stay as queried (Continuity). Exercises the real reload → reconcile_world → refresh_search_preview
-        // wiring, not the method in isolation.
+        // Through the real reload path, the preview follows a poll; results stay (Continuity).
         let repo = Repo::init();
         repo.write("a.rs", "alpha\n");
         repo.commit_all("c");
@@ -2741,7 +2915,7 @@ mod search_screen_render {
 
 // Style-level emphasis coverage for the match rows.
 mod search_row_emphasis {
-    use super::{common, dump, render_size};
+    use super::{Fill, common, dump, render_size};
     use common::{Repo, app_on, enter_tab};
     use herdr_reviewr::app::Tab;
     use herdr_reviewr::handle_key;
@@ -2759,8 +2933,7 @@ mod search_row_emphasis {
         SearchCompletion { generation: 1, outcome: SearchOutcome::Ready(results) }
     }
 
-    /// A code row too wide for the pane clips around its first matched span, keeping the
-    /// `line:` locator and marking the cut head with `…`.
+    /// A too-wide code row clips around its match, keeping `line:` and marking the cut.
     #[test]
     fn clipped_code_row_keeps_and_emphasizes_the_match() {
         let repo = Repo::init();
@@ -2770,8 +2943,7 @@ mod search_row_emphasis {
         enter_tab(&mut app, Tab::AllFiles);
         handle_key(&mut app, KeyEvent::from(KeyCode::Char('/')), AREA, default_keymap()).unwrap();
 
-        // A long head of `x`s pushes the match past the pane, so the row clips around the
-        // first matched span (`needle_marker`, 13 bytes) rather than the un-shown head.
+        // A long head pushes the match off the pane.
         let text = format!("{}needle_marker tail", "x".repeat(200));
         let start = 200u32;
         let hit = CodeHit { path: "a.rs".into(), line: 1, text, spans: vec![(start, start + 13)] };
@@ -2793,22 +2965,20 @@ mod search_row_emphasis {
         let x = row[..byte].chars().count() as u16;
         assert_eq!(
             buf.cell((x, y)).expect("cell").style().bg,
-            Some(app.palette().match_hl),
+            Some(app.palette().fill(Fill::Highlight)),
             "the matched span wears the match highlight",
         );
-        // A cell in the clipped `…x` head keeps the selection fill, not the match highlight —
-        // the band covers the match only, never spilling left across the cut.
+        // The clipped head keeps the selection fill, not the match highlight.
         let ell = row.find('…').unwrap();
         let head_x = row[..ell].chars().count() as u16 + 1;
         assert_ne!(
             buf.cell((head_x, y)).expect("cell").style().bg,
-            Some(app.palette().match_hl),
+            Some(app.palette().fill(Fill::Highlight)),
             "the clipped head is not highlighted",
         );
     }
 
-    /// A tab-indented code row expands its tabs to spaces, so the indentation shows and
-    /// the emphasis lands on the matched word, not shifted by the collapsed tabs
+    /// A tab-indented code row expands its tabs, the emphasis still on the match.
     #[test]
     fn tab_indented_code_row_expands_and_emphasizes() {
         let repo = Repo::init();
@@ -2838,13 +3008,12 @@ mod search_row_emphasis {
         let style = buf.cell((x, y as u16)).expect("cell").style();
         assert_eq!(
             style.bg,
-            Some(app.palette().match_hl),
+            Some(app.palette().fill(Fill::Highlight)),
             "the highlight tracks the word past the expanded tabs: {style:?}"
         );
     }
 
-    /// A multi-byte head forced through the clip path must paint, not panic — the
-    /// engine's span offsets are bytes and the cut walks char boundaries.
+    /// A multi-byte head through the clip paints rather than panics.
     #[test]
     fn clipped_multibyte_code_row_paints() {
         let repo = Repo::init();
@@ -2854,8 +3023,7 @@ mod search_row_emphasis {
         enter_tab(&mut app, Tab::AllFiles);
         handle_key(&mut app, KeyEvent::from(KeyCode::Char('/')), AREA, default_keymap()).unwrap();
 
-        // A wide multi-byte head (each `中` is 3 bytes, 2 columns) forces the clip's
-        // char-boundary walk onto boundaries a byte/column confusion would land off.
+        // `中` is 3 bytes and 2 columns, so bytes and columns diverge.
         let head = "中".repeat(200);
         let start = head.len() as u32; // 600 bytes in
         let hit = CodeHit {
@@ -2873,10 +3041,12 @@ mod search_row_emphasis {
             .lines()
             .position(|l| l.contains("needle"))
             .expect("the clipped multibyte row paints without panicking") as u16;
-        // The highlight starts exactly on the match, not shifted onto the multibyte head:
-        // the first highlighted cell on the row is `needle`'s `n`.
+        // The first highlighted cell is `needle`'s `n`.
         let hx = (0..buf.area.width)
-            .find(|&x| buf.cell((x, y)).expect("cell").style().bg == Some(app.palette().match_hl))
+            .find(|&x| {
+                buf.cell((x, y)).expect("cell").style().bg
+                    == Some(app.palette().fill(Fill::Highlight))
+            })
             .expect("the match is highlighted");
         assert_eq!(
             buf.cell((hx, y)).expect("cell").symbol(),
@@ -2917,8 +3087,7 @@ fn picker_app() -> App {
 fn the_last_sent_row_carries_its_tag_and_no_other_row_does() {
     let mut app = edited_app();
     write_comment(&mut app, "one");
-    // A prior send to release-bot arms the highlight there and tags the row, so the
-    // remembered default reads before `enter` fires it.
+    // A prior send arms and tags its row.
     app.last_sent_pane = Some("w8:p2".to_string());
     app.open_picker(vec![
         agent_row("w8:p1", "claude", "idle", "1"),
@@ -2944,9 +3113,7 @@ fn an_open_picker_dims_the_view_behind_it_but_never_the_footer() {
     ]);
     let dimmed = render_buffer(&app);
 
-    // The tab bar recedes toward the theme base while the picker is up.
-    // Locate a lettered header cell rather than assuming a column, so a header layout
-    // change cannot silently repoint the assertion.
+    // The tab bar recedes under the picker; find a lettered cell, not a fixed column.
     let x = (0..plain.area.width)
         .find(|&x| {
             plain
@@ -2961,7 +3128,7 @@ fn an_open_picker_dims_the_view_behind_it_but_never_the_footer() {
     // The footer is the picker's own key bar, so its primary hint keeps full brightness.
     let footer_y = dimmed.area.height - 1;
     let bright =
-        (0..dimmed.area.width).any(|x| dimmed.cell((x, footer_y)).is_some_and(|c| c.fg == PEACH));
+        (0..dimmed.area.width).any(|x| dimmed.cell((x, footer_y)).is_some_and(|c| c.fg == ACCENT));
     assert!(bright, "the footer's primary key hint stays at full brightness");
 }
 
@@ -2976,8 +3143,7 @@ fn neither_popup_reaches_the_footer_that_advertises_its_keys() {
         agent_row("w8:p2", "release-bot", "idle", "Grip Outreach Campaign"),
     ];
 
-    // Both popups place through one rule, `body_popup`, so at every pane size the footer keeps
-    // naming the keys the popup is listening for — it is the only surface that does
+    // At every size the popups leave the footer visible.
     for h in 8..=30u16 {
         app.open_list();
         let listed = dump(&render_size(&app, 44, h));
@@ -3057,8 +3223,7 @@ fn a_picker_taller_than_the_pane_scrolls_to_keep_the_highlight_visible() {
     let scrolled = dump(&render_size(&app, 80, 12));
     assert!(scrolled.contains("agent20"), "the view follows the highlight:\n{scrolled}");
 
-    // The popup clamps to the body band, so even this over-tall picker never covers the
-    // footer — the one surface advertising its keys.
+    // Even an over-tall picker leaves the footer visible.
     let last_row = scrolled.lines().last().unwrap_or_default().to_string();
     assert!(last_row.contains("enter"), "the footer keeps the picker's keys: {last_row:?}");
 }
@@ -3101,8 +3266,7 @@ fn a_click_on_a_picker_row_moves_the_highlight_and_misses_stay_inert() {
 
 // --- Header base label ------------------------------------------------------
 
-/// A repo on branch `feature` past `main`, with `origin/HEAD` naming `main` the default.
-/// The repo rides along: opening the picker shells out to git at click time.
+/// Branch `feature` past default `main`; the repo is returned for the picker's git calls.
 fn based_app() -> (Repo, App) {
     let r = Repo::init();
     r.write("hello.rs", "alpha\n");
@@ -3136,9 +3300,149 @@ fn the_branch_header_names_the_base_and_its_click_opens_the_picker() {
     let keymap = app.keymap().clone();
     handle_mouse(&mut app, click, AREA, &[], &keymap, &herdr_reviewr::export::Clipboard).unwrap();
     let frame = render(&app);
-    assert!(frame.contains("base · 2 branches"), "the click opens the picker popup");
+    assert!(frame.contains("base · 3 branches"), "the click opens the picker popup");
     assert!(frame.contains("dev"), "the sibling branch is a row");
     assert!(frame.contains("default"), "the default branch is marked");
+    assert!(frame.contains("current"), "the checked-out branch is marked");
+    assert!(!frame.contains('★'), "no glyph: the trail words carry the facts");
+
+    // Filter, three rows, two borders, and no idle probe row.
+    let top = frame.lines().position(|l| l.contains("┌ base")).unwrap();
+    let bottom = frame.lines().skip(top).position(|l| l.contains("└────")).unwrap();
+    assert_eq!(bottom, 5, "top border, filter line, three rows, bottom border: {frame}");
+}
+
+#[test]
+fn the_picker_title_counts_matches_while_filtering() {
+    let (r, mut app) = based_app();
+    app.open_base_picker();
+    assert!(render(&app).contains("base · 3 branches"));
+    app.input_push('d');
+    assert!(render(&app).contains("base · 1/3"), "matched over total: {}", render(&app));
+    app.close_base_picker();
+
+    // A non-branch pick is listed but never counted.
+    herdr_reviewr::git::write_base_pick(r.path(), "HEAD~1").unwrap();
+    app.set_scope(Scope::Branch).unwrap();
+    app.open_base_picker();
+    let frame = render(&app);
+    assert!(frame.contains("HEAD~1"), "{frame}");
+    assert!(frame.contains("base · 3 branches"), "{frame}");
+    app.input_push('e');
+    let frame = render(&app);
+    assert!(
+        frame.contains("base · 2/3"),
+        "dev and feature match, the rev row counts nowhere: {frame}"
+    );
+}
+
+#[test]
+fn a_probe_row_still_fits_when_every_branch_matches() {
+    // A probe hit grows a full box by one row.
+    let r = Repo::init();
+    r.write("hello.rs", "alpha\n");
+    r.commit_all("init");
+    r.set_origin_default("main", "main");
+    r.git(&["checkout", "-q", "-b", "v1.2-hotfix"]);
+    r.write("hello.rs", "alpha\nBETA\n");
+    r.commit_all("edit");
+    r.git(&["branch", "-D", "main"]);
+    r.git(&["tag", "v1.2", "HEAD~1"]);
+    let mut app = app_on(&r);
+    app.set_scope(Scope::Branch).unwrap();
+    app.open_base_picker();
+    for ch in "v1.2".chars() {
+        app.input_push(ch);
+    }
+    app.run_base_probe();
+    let frame = render(&app);
+    assert!(frame.contains("v1.2-hotfix"), "{frame}");
+    assert!(frame.contains('(') && frame.contains("v1.2 "), "the tag row paints: {frame}");
+    let rows: std::collections::BTreeSet<usize> = (0..AREA.height)
+        .flat_map(|row| (0..AREA.width).map(move |col| (col, row)))
+        .filter_map(|(col, row)| ui::hit_base_picker_row(AREA, &app, col, row))
+        .collect();
+    assert_eq!(rows.into_iter().collect::<Vec<_>>(), [0, 1], "the hit row is inside the box");
+}
+
+fn now_minus(secs: u64) -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+        .saturating_sub(secs)
+}
+
+/// A row carrying every trail word, painted at a width that fits and at widths that do not.
+fn worst_case_picker(app: &mut App) {
+    app.base_picker = Some(BasePicker {
+        rows: vec![BaseChoice::Branch {
+            name: "main".to_string(),
+            pr_base: true,
+            is_default: true,
+            current: true,
+            tip_secs: now_minus(2 * 3600),
+        }],
+        cursor: 0,
+        query: String::new(),
+        caret: 0,
+        probe: BaseProbe::Idle,
+    });
+    app.mode = Mode::BasePick;
+}
+
+#[test]
+fn a_narrow_pane_sheds_trail_words_before_the_name() {
+    let mut app = edited_app();
+    worst_case_picker(&mut app);
+    let wide = dump(&render_size(&app, 80, 20));
+    assert!(wide.contains("main"), "{wide}");
+    assert!(wide.contains("pr base · default · current · 2h"), "every word fits at 80: {wide}");
+
+    // Narrow, the trail drops from the right before the name clips.
+    let narrow = dump(&render_size(&app, 34, 20));
+    assert!(narrow.contains("main"), "{narrow}");
+    assert!(narrow.contains("pr base"), "the first word survives: {narrow}");
+    assert!(!narrow.contains("2h"), "the age goes first: {narrow}");
+    let tiny = dump(&render_size(&app, 14, 20));
+    assert!(tiny.contains("main"), "the name outlives every word: {tiny}");
+    assert!(!tiny.contains("pr base"), "{tiny}");
+}
+
+#[test]
+fn a_probe_row_is_clickable_below_the_matches() {
+    let r = Repo::init();
+    r.write("hello.rs", "alpha\n");
+    r.commit_all("init");
+    r.set_origin_default("main", "main");
+    r.git(&["branch", "v1.2-hotfix"]);
+    r.git(&["checkout", "-q", "-b", "feature"]);
+    r.write("hello.rs", "alpha\nBETA\n");
+    r.commit_all("edit");
+    r.git(&["tag", "v1.2", "HEAD~1"]);
+    let mut app = app_on(&r);
+    app.set_scope(Scope::Branch).unwrap();
+    app.open_base_picker();
+    for ch in "v1.2".chars() {
+        app.input_push(ch);
+    }
+    app.run_base_probe();
+    let frame = render(&app);
+    assert!(frame.contains("v1.2-hotfix"), "{frame}");
+    let hits: Vec<(u16, u16, usize)> = (0..AREA.height)
+        .flat_map(|row| (0..AREA.width).map(move |col| (col, row)))
+        .filter_map(|(col, row)| {
+            ui::hit_base_picker_row(AREA, &app, col, row).map(|i| (col, row, i))
+        })
+        .collect();
+    let rows: std::collections::BTreeSet<usize> = hits.iter().map(|h| h.2).collect();
+    assert_eq!(
+        rows.into_iter().collect::<Vec<_>>(),
+        [0, 1],
+        "both rows hit-test, the probe row too"
+    );
+    let probe_y = hits.iter().find(|h| h.2 == 1).unwrap().1;
+    let branch_y = hits.iter().find(|h| h.2 == 0).unwrap().1;
+    assert_eq!(probe_y, branch_y + 1, "the probe row sits under the match");
 }
 
 #[test]
@@ -3350,6 +3654,7 @@ fn without_a_resolving_base_the_header_reads_no_base() {
     let r = Repo::init();
     r.write("hello.rs", "alpha\n");
     r.commit_all("init");
+    r.git(&["branch", "-m", "main", "trunk"]); // no `main`/`master`: no default to fall back on
     r.git(&["checkout", "-q", "-b", "feature"]);
     let mut app = app_on(&r);
     app.set_scope(Scope::Branch).unwrap();
@@ -3360,10 +3665,35 @@ fn without_a_resolving_base_the_header_reads_no_base() {
 }
 
 #[test]
+fn a_local_only_repo_has_its_main_as_the_base() {
+    // Without a remote, a local `main` is the default.
+    let r = Repo::init();
+    r.write("hello.rs", "alpha\n");
+    r.commit_all("init");
+    r.git(&["checkout", "-q", "-b", "feature"]);
+    r.write("hello.rs", "alpha\nBETA\n");
+    r.commit_all("edit");
+    let mut app = app_on(&r);
+    app.set_scope(Scope::Branch).unwrap();
+    let line0 = render(&app).lines().next().unwrap().to_string();
+    assert!(line0.contains("[branch] vs main"), "the local main is the base: {line0}");
+    assert!(!line0.contains("missing"), "nothing is skipped: {line0}");
+    assert!(line0.contains("1 changed"), "the branch diffs against it: {line0}");
+
+    // On `main` itself the base is still `main`: the scope is the uncommitted diff.
+    r.git(&["checkout", "-q", "main"]);
+    let mut app = app_on(&r);
+    app.set_scope(Scope::Branch).unwrap();
+    let line0 = render(&app).lines().next().unwrap().to_string();
+    assert!(line0.contains("[branch] vs main"), "{line0}");
+}
+
+#[test]
 fn a_dormant_pick_shows_beside_the_empty_state() {
     let r = Repo::init();
     r.write("hello.rs", "alpha\n");
     r.commit_all("init");
+    r.git(&["branch", "-m", "main", "trunk"]); // no `main`/`master`: no default to fall back on
     herdr_reviewr::git::write_base_pick(r.path(), "gone").unwrap();
     r.git(&["checkout", "-q", "-b", "feature"]);
     let mut app = app_on(&r);
@@ -3430,9 +3760,7 @@ fn a_narrow_header_never_maps_a_click_outside_the_painted_base() {
     let mut app = app_on(&r);
     app.set_scope(Scope::Branch).unwrap();
 
-    // The base label truncates to its budget at a narrow width, and the hit test walks the
-    // same arithmetic the paint does: every column it claims carries painted label, and the
-    // claim is one unbroken run.
+    // Truncated, the label's hit columns are exactly its painted run.
     for width in [40u16, 56, 72] {
         let area = Rect { x: 0, y: 0, width, height: 12 };
         let line0 = dump(&render_size(&app, width, 12)).lines().next().unwrap().to_string();
@@ -3441,8 +3769,7 @@ fn a_narrow_header_never_maps_a_click_outside_the_painted_base() {
             .filter(|&c| ui::hit_header(area, &app, app.keymap(), c, 0) == Some(HeaderHit::Base))
             .collect();
         let Some((&first, &last)) = hits.first().zip(hits.last()) else {
-            // Too narrow for even one column of the name: the base left the header whole,
-            // so nothing paints a nameless `vs` and nothing claims it.
+            // No room for a name: no `vs`, no claim.
             assert!(!line0.contains("vs"), "width {width}: a nameless `vs` paints: {line0}");
             assert!(line0.contains("[branch]"), "width {width}: the scope survives: {line0}");
             continue;
@@ -3508,8 +3835,7 @@ fn the_hovered_row_shows_a_plus_in_its_change_bar_cell() {
     let buf = render_buffer(&app);
     assert_eq!(buf.cell((inner.x, inner.y)).unwrap().symbol(), "▌");
 
-    // Hovering anywhere on the row puts the `[+]` button over the number field; the
-    // change bar stays, so the diff signal never blinks.
+    // Hover puts `[+]` over the number, never the change bar.
     app.hover = Some((inner.x + 8, inner.y));
     let buf = render_buffer(&app);
     assert_eq!(buf.cell((inner.x, inner.y)).unwrap().symbol(), "▌");
@@ -3522,9 +3848,7 @@ fn the_hovered_row_shows_a_plus_in_its_change_bar_cell() {
 
 #[test]
 fn the_plus_button_right_aligns_in_a_wide_number_field() {
-    // A 1000-line file widens the number field past the 3-column minimum, so the
-    // right-aligned `[+]` leaves blank padding on its left, like the numbers it
-    // replaces.
+    // A wider number field right-aligns `[+]`, like its numbers.
     let r = Repo::init();
     r.write("base.rs", "fn main() {}\n");
     r.commit_all("init");
@@ -3555,10 +3879,8 @@ fn the_text_selection_highlights_the_dragged_span() {
     let (_repo, mut app) = selection_app();
     let area = Rect::new(0, 0, 140, 40);
     let inner = ui::read_inner_rect(area, &app);
-    let sel_bg = app.palette().sel_bg;
-    // The selection fill is its own slot, distinct by hue from the cursor fills, so a
-    // selection reads inside a cursor row. Park the cursor on the fully
-    // selected middle row so its cells still assert the selection fill won.
+    let sel_bg = app.palette().fill(Fill::Selection);
+    // The cursor on a selected row: the selection fill still wins.
     app.diff_cursor = 1;
 
     // `beta` on row 0 through char 1 (`本`) of row 2: a three-row stream selection.
@@ -3572,17 +3894,14 @@ fn the_text_selection_highlights_the_dragged_span() {
     };
     let buf = render_buffer(&app);
     let bg = |x: u16, y: u16| buf.cell((x, y)).unwrap().style().bg;
-    // The `b` of beta is selected; the chars before the anchor are not — the first row runs
-    // from its start character, not whole.
+    // The first row runs from the anchor character, not whole.
     assert_eq!(bg(inner.x + 5 + 6, inner.y), Some(sel_bg));
     assert_ne!(bg(inner.x + 5, inner.y), Some(sel_bg));
     assert_ne!(bg(inner.x + 5 + 5, inner.y), Some(sel_bg));
     // Row 1 lies whole between the endpoints: tab expansion through its last char.
     assert_eq!(bg(inner.x + 5, inner.y + 1), Some(sel_bg));
     assert_eq!(bg(inner.x + 5 + 6, inner.y + 1), Some(sel_bg));
-    // Row 2 runs up to its end character: both wide glyphs (each asserted at its first
-    // cell — the buffer diff skips a wide char's hidden continuation cell), and nothing
-    // past them.
+    // The last row ends at its end character, both wide glyphs included.
     assert_eq!(bg(inner.x + 5, inner.y + 2), Some(sel_bg));
     assert_eq!(bg(inner.x + 5 + 2, inner.y + 2), Some(sel_bg));
     assert_ne!(bg(inner.x + 5 + 4, inner.y + 2), Some(sel_bg));
@@ -3590,8 +3909,7 @@ fn the_text_selection_highlights_the_dragged_span() {
 
 // --- Commit picker and the commits header --------------------
 
-/// `main` with four commits, root first, plus an uncommitted edit. Returns the shas root
-/// first.
+/// `main` with four commits and an uncommitted edit; the shas root first.
 fn commits_app() -> (Repo, App, Vec<String>) {
     let r = Repo::init();
     r.write("root.rs", "r\n");
@@ -3910,4 +4228,704 @@ fn a_row_shows_one_ref_by_what_matters_most() {
     let out = render(&app);
     let top = out.lines().skip(1).find(|l| l.contains(&shas[3][..7])).unwrap();
     assert!(top.contains("  pr ") && !top.contains("origin/feature"), "{top}");
+}
+
+/// The default-right navigator's first inner column on the 140-wide test frame.
+const FILES_X0: u16 = 140 - 140 * 32 / 100 + 1;
+/// Its last inner column: the frame edge less the right border.
+const FILES_X1: u16 = 140 - 2;
+
+/// The files-pane row holding `token`: its y and its untrimmed inner text.
+fn files_row_at(buf: &Buffer, token: &str) -> (u16, String) {
+    let row = |y: u16| -> String {
+        (FILES_X0..=FILES_X1).map(|x| buf.cell((x, y)).unwrap().symbol().to_string()).collect()
+    };
+    let y = (0..buf.area.height)
+        .find(|&y| row(y).contains(token))
+        .unwrap_or_else(|| panic!("no files-pane row holds {token:?}"));
+    (y, row(y))
+}
+
+/// The files-pane row holding `token`, trailing padding trimmed.
+fn files_row(app: &App, token: &str) -> String {
+    files_row_at(&render_buffer(app), token).1.trim_end().to_string()
+}
+
+/// Whether the row holding `token` ends in a dot in the `M` marker's color.
+fn dot_at_edge(app: &App, token: &str) -> bool {
+    let buf = render_buffer(app);
+    let (y, _) = files_row_at(&buf, token);
+    let cell = buf.cell((FILES_X1, y)).unwrap();
+    cell.symbol() == "•" && cell.style().fg == Some(m_marker_fg(&buf))
+}
+
+/// The color of the `M` marker on the fixtures' edited `zz.rs` row.
+fn m_marker_fg(buf: &Buffer) -> ratatui::style::Color {
+    let (y, text) = files_row_at(buf, "M zz.rs");
+    let x = FILES_X0 + text.find("M zz.rs").unwrap() as u16;
+    buf.cell((x, y)).unwrap().style().fg.expect("the marker is colored")
+}
+
+/// `src/` and `docs/` committed, `src/ui.rs` and `zz.rs` edited, `zz.rs` for the color.
+fn dotted_repo() -> Repo {
+    let r = Repo::init();
+    r.write("src/app.rs", "x\n");
+    r.write("src/ui.rs", "y\n");
+    r.write("docs/a.md", "a\n");
+    r.write("docs/b.md", "b\n");
+    r.write("zz.rs", "z\n");
+    r.commit_all("init");
+    r.write("src/ui.rs", "y2\n");
+    r.write("zz.rs", "z2\n");
+    r
+}
+
+#[test]
+fn a_collapsed_all_files_folder_with_a_change_wears_a_dot() {
+    let r = dotted_repo();
+    let mut app = app_on(&r);
+    enter_tab(&mut app, Tab::AllFiles);
+    assert!(dot_at_edge(&app, "src/"), "src/ holds the edit: {:?}", files_row(&app, "src/"));
+    assert!(!files_row(&app, "docs/").contains('•'), "docs/ holds no change");
+    assert!(files_row(&app, "src/").starts_with("▸ src/"), "the chevron is the first column");
+
+    // Expanded, the children carry their own marker and the folder drops the dot.
+    app.focus = Focus::Files;
+    app.file_cursor = app.file_rows.iter().position(|r| r.dir_path() == Some("src")).unwrap();
+    app.expand_dir();
+    assert!(!files_row(&app, "src/").contains('•'), "an expanded folder wears no dot");
+    assert!(files_row(&app, "ui.rs").starts_with("  M ui.rs"), "the child carries the marker");
+}
+
+#[test]
+fn a_kept_change_under_an_ignored_folder_wears_the_same_dot() {
+    // The folder name dims, the dot keeps its color.
+    let r = dotted_repo();
+    r.write(".gitignore", "vendor/\n");
+    r.write("vendor/lib.rs", "v\n");
+    r.write("vendor/other.rs", "o\n");
+    r.git(&["add", "-f", "vendor/lib.rs", "vendor/other.rs", ".gitignore"]);
+    r.commit_all("vendor");
+    r.write("vendor/lib.rs", "v2\n");
+    r.write("zz.rs", "z3\n");
+    let mut app = app_on(&r);
+    enter_tab(&mut app, Tab::AllFiles);
+    assert!(dot_at_edge(&app, "vendor/"), "{:?}", files_row(&app, "vendor/"));
+}
+
+#[test]
+fn a_folder_whose_only_change_has_no_row_wears_no_dot() {
+    // A staged deletion has no row, so no dot; a plain `rm` keeps its `D` row and the dot.
+    let r = dotted_repo();
+    r.write("gone/a.rs", "a\n");
+    r.write("gone/b.rs", "b\n");
+    r.write("rmd/a.rs", "a\n");
+    r.write("rmd/b.rs", "b\n");
+    r.commit_all("more");
+    r.git(&["rm", "-q", "gone/a.rs"]);
+    std::fs::remove_file(r.path_buf().join("rmd/a.rs")).unwrap();
+    r.write("zz.rs", "z3\n");
+    let mut app = app_on(&r);
+    enter_tab(&mut app, Tab::AllFiles);
+    assert!(!files_row(&app, "gone/").contains('•'), "{:?}", files_row(&app, "gone/"));
+    assert!(dot_at_edge(&app, "rmd/"), "{:?}", files_row(&app, "rmd/"));
+}
+
+#[test]
+fn a_collapsed_changes_folder_wears_no_dot_and_reserves_nothing() {
+    // `Changes` paints no dot.
+    let r = dotted_repo();
+    r.write("src/app.rs", "x2\n"); // two changed files keep `src/` a directory row
+    let mut app = app_on(&r);
+    app.focus = Focus::Files;
+    app.file_cursor = app.file_rows.iter().position(|r| r.dir_path() == Some("src")).unwrap();
+    app.collapse_dir();
+    assert!(!files_row(&app, "src/").contains('•'), "no dot on Changes");
+    let wide = "n".repeat((FILES_X1 - FILES_X0) as usize - 2); // `▸ ` + name + `/` fills the row
+    r.write(&format!("{wide}/a.rs"), "a\n");
+    r.write(&format!("{wide}/b.rs"), "b\n");
+    app.reload().unwrap();
+    let row = files_row(&app, &wide[..20]);
+    assert_eq!(row, format!("▾ {wide}/"), "the exact-fit name is whole on Changes");
+    enter_tab(&mut app, Tab::AllFiles);
+    assert!(dot_at_edge(&app, "…"), "{:?}", files_row(&app, "…"));
+    assert_eq!(
+        files_row(&app, "…"),
+        format!("▸ …{}/ •", &wide[3..]),
+        "the reserve elides two columns"
+    );
+}
+
+#[test]
+fn the_folder_dot_follows_the_scope() {
+    let r = Repo::init();
+    r.write("src/a.rs", "x\n");
+    r.write("src/b.rs", "y\n");
+    r.write("zz.rs", "z\n");
+    r.commit_all("base");
+    r.git(&["checkout", "-q", "-b", "feature"]);
+    r.write("src/a.rs", "x2\n");
+    r.write("zz.rs", "z2\n");
+    r.commit_all("feature work"); // committed on the branch, worktree clean
+    let mut app = App::new(r.path_buf(), Scope::Uncommitted, Some("main".to_string()));
+    app.reload().unwrap();
+    enter_tab(&mut app, Tab::AllFiles);
+    assert!(!files_row(&app, "src/").contains('•'), "nothing uncommitted under src/");
+
+    app.set_scope(Scope::Branch).unwrap();
+    common::land_world(&mut app);
+    assert!(dot_at_edge(&app, "src/"), "the branch scope changed src/a.rs");
+
+    app.set_scope(Scope::Uncommitted).unwrap();
+    common::land_world(&mut app);
+    assert!(!files_row(&app, "src/").contains('•'), "back to uncommitted, the dot clears");
+}
+
+#[test]
+fn a_long_folder_name_leaves_room_for_the_dot() {
+    let r = Repo::init();
+    let dir = "a_directory_name_far_wider_than_the_files_pane_can_ever_hold_at_this_width";
+    r.write(&format!("{dir}/one.rs"), "1\n");
+    r.write(&format!("{dir}/two.rs"), "2\n");
+    r.write("zz.rs", "z\n");
+    r.commit_all("init");
+    r.write(&format!("{dir}/one.rs"), "1b\n");
+    r.write("zz.rs", "z2\n");
+    let mut app = app_on(&r);
+    enter_tab(&mut app, Tab::AllFiles);
+    assert!(dot_at_edge(&app, "…"), "{:?}", files_row(&app, "…"));
+    let row = files_row(&app, "…");
+    assert!(row.starts_with("▸ …") && row.contains("this_width/ •"), "head-elided: {row:?}");
+    let collapsed_name = row.trim_end_matches(" •").to_string();
+
+    app.focus = Focus::Files;
+    app.file_cursor = app.file_rows.iter().position(|r| r.dir_path() == Some(dir)).unwrap();
+    app.expand_dir();
+    let row = files_row(&app, "…");
+    assert_eq!(row.replacen('▾', "▸", 1), collapsed_name, "the name reads the same expanded");
+}
+
+#[test]
+fn rendered_cards_sit_under_the_last_row_of_their_block() {
+    // A paragraph wrapping to several rendered rows, its source line 4 (`beta`) deleted.
+    let r = Repo::init();
+    let long = "gamma ".repeat(30) + "omega";
+    r.write("doc.md", &format!("# Head\n\nalpha\nbeta\n{long}\n\n- item\n"));
+    r.commit_all("init");
+    r.write("doc.md", &format!("# Head\n\nalpha\n{long}\n\n- item\n"));
+    let mut app = app_on_rendered(&r);
+    app.focus = Focus::Diff;
+
+    // From source: one comment per side.
+    app.toggle_rendered();
+    for (marker, text) in [(' ', "on alpha"), ('-', "on the removal")] {
+        app.diff_cursor = app
+            .visible
+            .iter()
+            .position(|row| row.marker() == marker && row.text() == marker_text(marker))
+            .unwrap();
+        app.start_comment();
+        for ch in text.chars() {
+            app.input_push(ch);
+        }
+        app.submit_comment();
+    }
+    assert_eq!(app.store.len(), 2);
+
+    app.toggle_rendered();
+    assert!(app.rendered_active());
+    let out = render(&app);
+    let lines: Vec<&str> = out.lines().collect();
+    let y = |needle: &str| lines.iter().position(|l| l.contains(needle)).unwrap();
+    let (first, last, item) = (y("alpha gamma"), y("omega"), y("item"));
+    assert!(first < last, "the paragraph wraps to several rows:\n{out}");
+    for text in ["on alpha", "on the removal"] {
+        let card = y(text);
+        assert!(last < card && card < item, "{text:?} sits under the block's last row:\n{out}");
+    }
+
+    // A draft on the paragraph's first row opens where its card will sit.
+    app.store.take(1);
+    app.store.take(0);
+    app.diff_cursor = app.visible.iter().position(|row| row.text().contains("alpha")).unwrap();
+    app.start_comment();
+    let out = render(&app);
+    let lines: Vec<&str> = out.lines().collect();
+    let y = |needle: &str| lines.iter().position(|l| l.contains(needle)).unwrap();
+    assert!(y("omega") < y("comment ·"), "the composer splices under the block:\n{out}");
+}
+
+/// The fixture row's text a marker picks out.
+fn marker_text(marker: char) -> &'static str {
+    if marker == '-' { "beta" } else { "alpha" }
+}
+
+#[test]
+fn a_hovered_rendered_row_shows_the_plus_button_and_a_commented_block_its_accent() {
+    let r = Repo::init();
+    r.write("doc.md", "# Head\n\nbody\n");
+    r.commit_all("init");
+    let mut app = app_on(&r);
+    enter_tab(&mut app, Tab::AllFiles);
+    app.focus = Focus::Diff;
+    let area = Rect::new(0, 0, 140, 40);
+    let inner = ui::read_inner_rect(area, &app);
+
+    app.hover = Some((inner.x + 8, inner.y));
+    let buf = render_buffer(&app);
+    assert_eq!(buf.cell((inner.x + 1, inner.y)).unwrap().symbol(), "[");
+    assert_eq!(buf.cell((inner.x + 2, inner.y)).unwrap().symbol(), "+");
+    assert_eq!(buf.cell((inner.x + 3, inner.y)).unwrap().symbol(), "]");
+
+    // A comment on the heading paints its number in the comment accent.
+    app.hover = None;
+    app.diff_cursor = 0;
+    app.start_comment();
+    app.input_push('x');
+    app.submit_comment();
+    let buf = render_buffer(&app);
+    let num = buf.cell((inner.x + 3, inner.y)).unwrap();
+    assert_eq!(num.symbol(), "1");
+    // The cursor sits on it, so the comment color resolves on the cursor fill.
+    let comment = app.palette().ink(Ink::Comment, Fill::Cursor);
+    assert_eq!(num.fg, comment, "the commented block's number wears your comment color");
+}
+
+#[test]
+fn rendered_change_marks_paint_bars_and_marker_rows() {
+    let r = Repo::init();
+    r.write(
+        "doc.md",
+        "# Head\n\nsame para\n\nold words\n\nkeep one\n\ngone para\n\nkeep\n\n<!-- x -->\n\n- item\n",
+    );
+    r.commit_all("init");
+    r.write(
+        "doc.md",
+        "# Head\n\nsame para\n\nnew words\n\nkeep one\n\nkeep\n\n<!-- y -->\n\n- item\n- added\n",
+    );
+    let mut app = app_on_rendered(&r);
+    app.focus = Focus::Diff;
+    app.diff_cursor = 0;
+    assert!(app.rendered_active());
+    let area = Rect::new(0, 0, 140, 40);
+    let inner = ui::read_inner_rect(area, &app);
+    let buf = render_buffer(&app);
+    let pal = *app.palette();
+    // The bar cell and text of the painted read-pane row showing `needle`.
+    let row_of = |needle: &str| {
+        (inner.y..inner.y + inner.height)
+            .find(|&y| {
+                let line: String = (inner.x..inner.x + inner.width)
+                    .map(|x| buf.cell((x, y)).unwrap().symbol().to_string())
+                    .collect();
+                line.contains(needle)
+            })
+            .unwrap_or_else(|| panic!("{needle} painted:\n{}", dump(&buf)))
+    };
+    let bar = |needle: &str| {
+        let cell = buf.cell((inner.x, row_of(needle))).unwrap();
+        (cell.symbol().to_string(), cell.fg)
+    };
+    let ink = |ink| pal.mark(ink, Fill::Base);
+    let bar_cell = |b: Bar| {
+        let i = if b == Bar::Added { Ink::Added } else { Ink::Modified };
+        ("▌".to_string(), ink(i))
+    };
+    let marker_cell = |k: MarkerKind| {
+        let i = if k == MarkerKind::Removed { Ink::Removed } else { Ink::Modified };
+        ("▌".to_string(), ink(i))
+    };
+    assert_eq!(bar("new words"), bar_cell(Bar::Modified), "a modified block is amber");
+    assert_eq!(bar("added"), bar_cell(Bar::Added), "a block that only gained is green");
+    assert_eq!(bar("same para").0, " ", "an unchanged block wears no bar");
+    assert_eq!(bar("− 1 line removed"), marker_cell(MarkerKind::Removed));
+    assert_eq!(
+        bar("⚠ 1 changed line doesn't render · m to see"),
+        marker_cell(MarkerKind::Unrendered)
+    );
+    // The removed marker sits where the block was, between its neighbours.
+    let (words, removed, keep) = (row_of("keep one"), row_of("line removed"), row_of("9 keep"));
+    assert!(words < removed && removed < keep, "{}", dump(&buf));
+
+    // A narrow pane cuts a marker to its width with `…`, never past the pane's edge.
+    let narrow = render_size(&app, 50, 40);
+    let marker = dump(&narrow).lines().find(|l| l.contains("⚠")).map(str::to_string);
+    let marker = marker.unwrap_or_else(|| panic!("the marker paints:\n{}", dump(&narrow)));
+    assert!(marker.contains('…'), "{marker:?}");
+}
+
+#[test]
+fn find_lights_its_matches_on_rendered_rows() {
+    let r = Repo::init();
+    r.write("doc.md", "# Head\n\nsome **needle** here\n");
+    r.commit_all("init");
+    let mut app = app_on_rendered(&r);
+    enter_tab(&mut app, Tab::AllFiles);
+    app.focus = Focus::Diff;
+    assert!(app.rendered_active());
+    app.open_find();
+    for ch in "needle".chars() {
+        app.input_push(ch);
+    }
+    let buf = render_buffer(&app);
+    let pal = *app.palette();
+    let area = Rect::new(0, 0, 140, 40);
+    let inner = ui::read_inner_rect(area, &app);
+    let lit: String = (inner.y..inner.y + inner.height)
+        .flat_map(|y| (inner.x..inner.x + inner.width).map(move |x| (x, y)))
+        .filter_map(|(x, y)| {
+            buf.cell((x, y))
+                .filter(|c| c.bg == pal.fill(Fill::Highlight))
+                .map(|c| c.symbol().to_string())
+        })
+        .collect();
+    assert_eq!(lit, "needle", "only the match lights:\n{}", dump(&buf));
+}
+
+#[test]
+fn a_collapsed_summary_paints_the_changes_its_body_hides() {
+    let r = Repo::init();
+    let doc = |body: &str| {
+        format!("Intro\n\n<details>\n<summary>More</summary>\n\n{body}\n\n</details>\n")
+    };
+    r.write("doc.md", &doc("body one"));
+    r.commit_all("init");
+    r.write("doc.md", &doc("body two"));
+    let mut app = app_on_rendered(&r);
+    app.focus = Focus::Diff;
+    app.toggle_details("More#0");
+    let out = render(&app);
+    assert!(out.contains("▸ More  · 2 changed lines"), "the summary names what it hides:\n{out}");
+}
+
+#[test]
+fn the_quit_question_owns_the_footer_and_the_blocked_screen() {
+    let mut app = edited_app();
+    on_changed_line(&mut app);
+    app.start_comment();
+    app.input_push('n');
+    app.submit_comment();
+    app.request_quit();
+    let row = footer_line(&render_at(&app, 100));
+    assert!(
+        row.contains("Q quit (1 pending)") && row.contains("esc cancel"),
+        "the footer is the question:\n{row}"
+    );
+    assert!(row.contains("s send 1") && row.contains("y copy"), "{row}");
+    assert!(!row.trim_end().ends_with('?'), "the question owns the bar:\n{row}");
+
+    // A pane-width row keeps the way out, even with a status left over from the comment.
+    app.status = "comment added".to_string();
+    let narrow = footer_line(&render_at(&app, 40));
+    assert!(narrow.contains("Q quit") && narrow.contains("esc cancel"), "{narrow}");
+    assert!(!narrow.contains("comment added"), "the question owns the row:\n{narrow}");
+
+    app.set_config_error("config: invalid value for `theme`".to_string());
+    let out = render(&app);
+    let flat = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains(
+            "1 unsent comment comes back once the config is fixed. Press Q to quit and lose it."
+        ),
+        "{out}"
+    );
+}
+
+#[test]
+fn the_pr_tab_names_the_forge_and_words_checks_one_way() {
+    use herdr_reviewr::app::Tab;
+    use herdr_reviewr::forge::{Check, CheckStatus, PrSnapshot, PrView};
+    let r = Repo::init();
+    r.write("x.rs", "y\n");
+    r.commit_all("init");
+    let mut app = app_on(&r);
+    app.pr_forge = herdr_reviewr::git::Forge::GitLab;
+    assert!(render(&app).contains("3 MR"), "GitLab's tab says MR");
+
+    app.set_tab(Tab::Pr).unwrap();
+    for (status, rollup) in [
+        (CheckStatus::Success, "✓ 2 checks passed"),
+        (CheckStatus::Failure, "✗ 2 checks failing"),
+        (CheckStatus::Running, "● checks running"),
+        // A skipped check never reads as passed.
+        (CheckStatus::Skipped, "⊘ checks skipped"),
+    ] {
+        let check = |name: &str| Check { name: name.into(), status };
+        app.pr = PrView::Pr(Box::new(PrSnapshot {
+            checks: vec![check("ci"), check("lint")],
+            ..common::pr_snapshot()
+        }));
+        let out = render_at(&app, 140);
+        assert!(footer_line(&out).contains(rollup), "the footer says {rollup}:\n{out}");
+        assert_eq!(
+            out.matches(rollup).count(),
+            2,
+            "the footer and the navigator say {rollup}:\n{out}"
+        );
+    }
+}
+
+#[test]
+fn a_trimmed_modal_row_always_shows_its_ellipsis() {
+    let mut app = edited_app();
+    on_changed_line(&mut app);
+    for n in 1..=100 {
+        app.start_comment();
+        app.input_push('n');
+        app.submit_comment();
+        if ![1, 9, 10, 99, 100].contains(&n) {
+            continue;
+        }
+        app.request_quit();
+        for w in 30..=80u16 {
+            let row = footer_line(&render_at(&app, w));
+            let row = row.trim_end();
+            assert!(row.chars().count() <= usize::from(w), "{n} at {w} overflows:\n{row}");
+            if !row.contains("y copy") {
+                assert!(row.ends_with('…'), "{n} at {w} trims without its `…`:\n{row}");
+            }
+        }
+        app.confirming_quit = false;
+    }
+}
+
+/// Chrome paints by meaning: a popup's border is the accent, the composer's is your comment
+/// color, the footer's status message is plain text, in every theme.
+#[test]
+fn chrome_paints_roles_by_meaning() {
+    let any_fg = |buf: &Buffer, color| {
+        (0..buf.area.height)
+            .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+            .any(|(x, y)| buf.cell((x, y)).is_some_and(|c| c.fg == color))
+    };
+    for theme in ["catppuccin", "ayu"] {
+        let mut app = edited_app();
+        app.set_cli_theme(Some(theme.to_string()));
+        let p = *app.palette();
+        on_changed_line(&mut app);
+
+        // The composer's border wears your comment color.
+        app.start_comment();
+        assert!(any_fg(&render_buffer(&app), p.mark(Ink::Comment, Fill::Base)), "{theme}");
+        app.input_push('x');
+        app.submit_comment();
+
+        // The comment list is a popup: its border is the accent.
+        app.open_list();
+        let buf = render_buffer(&app);
+        // The border cell just left of the popup's title: the footer's keys are the accent too.
+        let (x, y) = token_at(&buf, "Comments", 0);
+        let border = buf.cell((x - 2, y)).unwrap();
+        assert_eq!(border.fg, p.mark(Ink::Accent, Fill::Base), "{theme}: {:?}", border.symbol());
+        app.close_list();
+
+        // The status message reports in plain text on the footer bar.
+        app.status = "comment added".to_string();
+        let buf = render_buffer(&app);
+        let footer_y = buf.area.height - 1;
+        let row: String =
+            (0..buf.area.width).map(|x| buf.cell((x, footer_y)).unwrap().symbol()).collect();
+        let byte = row.find("comment added").expect("the status shows");
+        let at = u16::try_from(row[..byte].chars().count()).unwrap();
+        let status = buf.cell((at, footer_y)).map(|c| c.fg);
+        assert_eq!(status, Some(p.ink(Ink::Text, Fill::Bar)), "{theme}: the status is plain text");
+    }
+}
+
+/// Fills stack in one order: a find match wins over the diff row under it, and a line range
+/// picked for a comment paints the selection fill, never the unfocused cursor's.
+#[test]
+fn fills_stack_in_one_order() {
+    let mut app = edited_app();
+    let p = *app.palette();
+    on_changed_line(&mut app);
+    let added_row = app.diff_cursor;
+    let bgs = |app: &App| {
+        let buf = render_buffer(app);
+        (0..buf.area.height)
+            .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+            .filter_map(|(x, y)| buf.cell((x, y)).map(|c| c.bg))
+            .collect::<Vec<_>>()
+    };
+
+    // A match on an added row paints the highlight fill over the row's own.
+    app.open_find();
+    for ch in "BETA".chars() {
+        app.input_push(ch);
+    }
+    assert!(bgs(&app).contains(&p.fill(Fill::Highlight)), "the match lights over the added row");
+    app.close_find();
+
+    // A picked line range paints the selection fill, distinct from the unfocused cursor.
+    // Anchor at the top, cursor on the added row: the rows between are the range.
+    app.diff_cursor = 0;
+    app.toggle_select();
+    app.diff_cursor = added_row;
+    let painted = bgs(&app);
+    assert!(painted.contains(&p.fill(Fill::Selection)), "the range wears the selection fill");
+}
+
+/// The buffer cell where `needle` first paints.
+fn cell_of<'a>(buf: &'a Buffer, needle: &str) -> &'a ratatui::buffer::Cell {
+    buf.cell(token_at(buf, needle, 0)).unwrap()
+}
+
+/// Inline code in rendered markdown sits on the code chip; the cursor row's fill stacks above
+/// it.
+#[test]
+fn inline_code_wears_its_chip_under_everything_but_the_cursor() {
+    let r = Repo::init();
+    r.write("doc.md", "# Head\n\nalpha\n");
+    r.commit_all("init");
+    r.write("doc.md", "# Head\n\nrun `cargo test` now\n\nomega\n");
+    let mut app = app_on_rendered(&r);
+    app.focus = Focus::Diff;
+    let p = *app.palette();
+    let row_of = |app: &App, needle: &str| {
+        app.visible.iter().position(|row| row.text().contains(needle)).unwrap()
+    };
+
+    app.diff_cursor = row_of(&app, "omega");
+    assert_eq!(cell_of(&render_buffer(&app), "cargo").bg, p.fill(Fill::Code));
+    app.diff_cursor = row_of(&app, "cargo");
+    assert_eq!(cell_of(&render_buffer(&app), "cargo").bg, p.fill(Fill::Cursor));
+}
+
+/// Running and queued checks are yellow, like herdr's working dot and GitHub's pending checks;
+/// a draft PR's chip is muted.
+#[test]
+fn running_checks_are_yellow_and_a_draft_is_muted() {
+    use herdr_reviewr::app::Tab;
+    use herdr_reviewr::forge::{Check, CheckStatus, PrSnapshot, PrView};
+    let r = Repo::init();
+    r.write("x.rs", "y\n");
+    r.commit_all("init");
+    let mut app = app_on(&r);
+    let p = *app.palette();
+    app.set_tab(Tab::Pr).unwrap();
+    let check = |name: &str, status| Check { name: name.into(), status };
+    app.pr = PrView::Pr(Box::new(PrSnapshot {
+        is_draft: true,
+        checks: vec![check("ci", CheckStatus::Running), check("lint", CheckStatus::Pending)],
+        ..common::pr_snapshot()
+    }));
+    let buf = render_buffer(&app);
+    let yellow = [Fill::Base, Fill::Bar, Fill::Cursor, Fill::CursorInactive]
+        .map(|on| p.mark(Ink::Warning, on));
+    // Each check row's glyph; the one-line rollup is plain text for every status.
+    for row in ["● ci", "○ lint"] {
+        let fg = cell_of(&buf, row).fg;
+        assert!(yellow.contains(&fg), "{row:?} paints {fg:?}, not yellow");
+    }
+    assert_eq!(cell_of(&buf, "draft").fg, p.ink(Ink::TextMuted, Fill::Bar));
+}
+
+/// A syntax token on the cursor row keeps the legibility it has on the plain background:
+/// tokyo-night-day's dim comment, which its cursor fill would otherwise wash out.
+#[test]
+fn syntax_on_the_cursor_row_keeps_its_legibility() {
+    use herdr_reviewr::roles::contrast;
+    let r = Repo::init();
+    r.write("a.rs", "// quiet note\nfn x() {}\n");
+    r.commit_all("init");
+    r.write("a.rs", "// quiet note\nfn y() {}\n");
+    let mut app = app_on(&r);
+    app.set_cli_theme(Some("tokyo-night-day".to_string()));
+    app.reload().unwrap(); // highlight with this theme's syntax colors
+    app.focus = Focus::Diff;
+    let p = *app.palette();
+    let row_of = |app: &App, needle: &str| {
+        app.visible.iter().position(|row| row.text().contains(needle)).unwrap()
+    };
+
+    app.diff_cursor = row_of(&app, "fn y");
+    let plain = cell_of(&render_buffer(&app), "quiet").fg;
+    app.diff_cursor = row_of(&app, "quiet");
+    let buf = render_buffer(&app);
+    let lit = cell_of(&buf, "quiet");
+    assert_eq!(lit.bg, p.fill(Fill::Cursor), "the comment sits on the cursor row");
+    let want = contrast(plain, p.fill(Fill::Base)).min(4.5) - 0.05;
+    let got = contrast(lit.fg, lit.bg);
+    assert!(got >= want, "{got:.2} on the cursor row, {want:.2} on the background");
+}
+
+/// A syntax token on the cursor row keeps its hue, even one that shares a role's color: nord's
+/// keyword blue is its comment color, and resolving it as that role once grayed it.
+#[test]
+fn syntax_on_the_cursor_row_keeps_its_hue() {
+    use palette::{IntoColor, Oklch, Srgb};
+    let polar = |c: ratatui::style::Color| {
+        let ratatui::style::Color::Rgb(r, g, b) = c else { panic!("{c:?}") };
+        let lch: Oklch<f64> = Srgb::new(r, g, b).into_format::<f64>().into_linear().into_color();
+        (lch.hue.into_positive_degrees(), lch.chroma)
+    };
+    let theme = "nord";
+    let r = Repo::init();
+    r.write(
+        "a.rs",
+        "fn x() {}
+struct Item;
+",
+    );
+    r.commit_all("init");
+    r.write(
+        "a.rs",
+        "fn x() {}
+struct Item;
+// edit
+",
+    );
+    let mut app = app_on(&r);
+    app.set_cli_theme(Some(theme.to_string()));
+    app.reload().unwrap(); // highlight with this theme's syntax colors
+    app.focus = Focus::Diff;
+    let row_of = |app: &App, needle: &str| {
+        app.visible.iter().position(|row| row.text().contains(needle)).unwrap()
+    };
+    app.diff_cursor = row_of(&app, "edit");
+    let plain = cell_of(&render_buffer(&app), "struct").fg;
+    app.diff_cursor = row_of(&app, "struct");
+    let lit = cell_of(&render_buffer(&app), "struct").fg;
+    let ((hue, chroma), (lit_hue, lit_chroma)) = (polar(plain), polar(lit));
+    let turn = (hue - lit_hue).abs().min(360.0 - (hue - lit_hue).abs());
+    assert!(turn < 10.0, "{theme}: hue {hue:.0}° became {lit_hue:.0}°");
+    // A light cursor row can force a token to the edge of sRGB, where chroma must give;
+    // a blend toward body text loses far more.
+    assert!(lit_chroma >= chroma * 0.5, "{theme}: chroma {chroma:.3} fell to {lit_chroma:.3}");
+}
+
+/// The line field paints its label, the typed number, the file's line count at the right and
+/// its own footer; its digits light no find match. The `?` bar lists `:`.
+#[test]
+fn the_line_field_paints_its_number_count_and_footer() {
+    let r = Repo::init();
+    r.write("base.txt", "x\n");
+    r.commit_all("init");
+    let text = (1..=2048).fold(String::new(), |mut text, i| {
+        use std::fmt::Write as _;
+        writeln!(text, "row {i}").unwrap();
+        text
+    });
+    r.write("m.rs", &text);
+    let mut app = app_on(&r);
+    let keymap = Keymap::default();
+    let area = Rect::new(0, 0, 140, 40);
+    let key = |app: &mut App, code| handle_key(app, KeyEvent::from(code), area, &keymap).unwrap();
+
+    key(&mut app, KeyCode::Char('?'));
+    assert!(dump(&render_buffer(&app)).contains(": line"), "the go band lists `:`");
+    key(&mut app, KeyCode::Char('?'));
+
+    key(&mut app, KeyCode::Char(':'));
+    for ch in "1337".chars() {
+        key(&mut app, KeyCode::Char(ch));
+    }
+    let out = dump(&render_buffer(&app));
+    assert!(out.contains("line 1337"), "the label and the number:\n{out}");
+    assert!(out.contains("of 2048"), "the file's line count:\n{out}");
+    assert!(footer_line(&out).contains("enter go"), "the field's footer:\n{out}");
+
+    // The digits are a line, not a search: `row 1337` lights no match.
+    let hl = app.palette().fill(Fill::Highlight);
+    assert!(!render_buffer(&app).content.iter().any(|c| c.bg == hl), "no find highlight");
 }
